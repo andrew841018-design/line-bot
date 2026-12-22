@@ -97,6 +97,11 @@ def _send_to_group(group_id: str, text: str) -> bool:
             log.warning("no LINE token")
             return False
         text = validate_push_text(text, source="process_pending_media")
+        if not text.strip():
+            # 2026-12-22：被送出前檢查擋成空字就不送（空訊息會被 LINE 拒收），只記一行。被擋＝已處理：
+            # 回 True 讓這筆從待送清掉（改前是送出「被擋下」那句再清掉），不留著每輪重試、發 Discord。
+            log.warning("pending media reply blocked by outbound validation; dropped")
+            return True
         cfg = _msg.Configuration(access_token=token)
         with _msg.ApiClient(cfg) as api_client:
             api = _msg.MessagingApi(api_client)

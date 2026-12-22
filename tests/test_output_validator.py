@@ -18,7 +18,7 @@ def test_blocks_stale_runtime_year_claim():
 
     assert not result.ok
     assert result.reason == "stale_current_year:2024!=2026"
-    assert "過期的年份基準" in result.text
+    assert result.text == ""  # 2026-12-22 計畫 B：不送替代句
 
 
 def test_blocks_full_width_stale_runtime_year_claim():
@@ -53,7 +53,7 @@ def test_blocks_internal_knowledge_cutoff_claim():
 
     assert not result.ok
     assert result.reason == "internal_source_claim"
-    assert "內部資料庫" in result.text
+    assert result.text == ""  # 2026-12-22 計畫 B：不送替代句
 
 
 def test_blocks_chinese_internal_trace_leak():
@@ -234,7 +234,7 @@ def test_blocks_latest_official_statistics_without_source_or_date():
 
     assert not result.ok
     assert result.reason == "unverified_current_or_official_data"
-    assert "缺少來源或資料日期" in result.text
+    assert result.text == ""  # 2026-12-22 計畫 B：不送替代句
 
 
 def test_blocks_chinese_numeral_latest_official_statistics_without_source():
@@ -277,29 +277,22 @@ def test_allows_local_calendar_or_todo_status_without_source():
     assert result.ok
 
 
-def test_line_push_client_sanitizes_raw_text_message_before_post():
-    captured = {}
-
-    class Resp:
-        status_code = 200
-        text = ""
+def test_line_push_client_drops_a_blocked_text_message_before_post():
+    """2026-12-22 計畫 B：以前換成「過期的年份基準」那句內部說明送進群組；現在整則不送、不打 LINE。"""
 
     class Session:
-        def post(self, url, *, headers, json, timeout):
-            captured["json"] = json
-            return Resp()
+        def post(self, *args, **kwargs):  # pragma: no cover - should not be called
+            raise AssertionError("a blocked push should not call LINE API")
 
-    ok = line_push_client.push_messages(
-        "GROUP",
-        [{"type": "text", "text": "現在是2024年，2025年的完整數據尚未發布。"}],
-        session=Session(),
-        fallback_token="token",
-    )
+    with pytest.raises(line_push_client.LinePushError) as exc:
+        line_push_client.push_messages(
+            "GROUP",
+            [{"type": "text", "text": "現在是2024年，2025年的完整數據尚未發布。"}],
+            session=Session(),
+            fallback_token="token",
+        )
 
-    assert ok
-    sent_text = captured["json"]["messages"][0]["text"]
-    assert "過期的年份基準" in sent_text
-    assert "2024年" not in sent_text
+    assert exc.value.status_code == 400
 
 
 def test_line_push_client_rejects_all_suppressed_empty_text_message():
@@ -334,38 +327,30 @@ def test_line_push_client_rejects_all_suppressed_low_value_helpless_text():
     assert exc.value.status_code == 400
 
 
-def test_line_push_client_downgrades_blocked_textv2_to_plain_text():
-    captured = {}
-
-    class Resp:
-        status_code = 200
-        text = ""
+def test_line_push_client_drops_a_blocked_textv2():
+    """2026-12-22 計畫 B：以前降成純文字的內部說明送出；現在整則不送、不打 LINE。"""
 
     class Session:
-        def post(self, url, *, headers, json, timeout):
-            captured["json"] = json
-            return Resp()
+        def post(self, *args, **kwargs):  # pragma: no cover - should not be called
+            raise AssertionError("a blocked push should not call LINE API")
 
-    ok = line_push_client.push_messages(
-        "GROUP",
-        [
-            {
-                "type": "textV2",
-                "text": "現在是2024年，{target} 要注意。",
-                "substitution": {
-                    "target": {
-                        "type": "mention",
-                        "mentionee": {"type": "user", "userId": "U" + "0" * 32},
-                    }
-                },
-            }
-        ],
-        session=Session(),
-        fallback_token="token",
-    )
+    with pytest.raises(line_push_client.LinePushError) as exc:
+        line_push_client.push_messages(
+            "GROUP",
+            [
+                {
+                    "type": "textV2",
+                    "text": "現在是2024年，{target} 要注意。",
+                    "substitution": {
+                        "target": {
+                            "type": "mention",
+                            "mentionee": {"type": "user", "userId": "U" + "0" * 32},
+                        }
+                    },
+                }
+            ],
+            session=Session(),
+            fallback_token="token",
+        )
 
-    assert ok
-    message = captured["json"]["messages"][0]
-    assert message["type"] == "text"
-    assert "substitution" not in message
-    assert "過期的年份基準" in message["text"]
+    assert exc.value.status_code == 400

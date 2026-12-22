@@ -30,8 +30,10 @@ FALLBACK_KEY = str(uuid.uuid5(uuid.NAMESPACE_URL, "test:calendar:fallback"))
 _LONG_NAME = "很長很長的家人稱呼一二三四五六七八九十甲乙"  # a configured alias of 19+ characters
 
 
-def _verdict(text: str) -> tuple:
-    result = output_validator.validate_outbound_text(text)
+def _verdict(text: str, *, family_text: bool = False) -> tuple:
+    """family_text=True is how a calendar reminder is checked on its way out (source "event_reminder", 2026-12-22
+    計畫 B R2): the stale-year, internal-source and latest-data rules do not apply to the family's own words."""
+    result = output_validator.validate_outbound_text(text, family_text=family_text)
     return result.ok, result.reason, result.text == text
 
 
@@ -101,10 +103,11 @@ def test_a_calendar_reminder_never_goes_out_as_the_blocked_sentence_because_of_i
     )
     sent_text = posted[0]["messages"][0]["text"]
     assert "家長會" in sent_text and "被擋下" not in sent_text
-    assert spec["kind"] == "text"  # the @ is dropped, the reminder is not
-    assert spec["text"] == line_mentions.text_with_plain_mentions(
-        body, line_mentions.event_mention_targets(event), line_mentions.event_plain_labels(event)
-    )
+    # 2026-12-22 計畫 B R2: the template is family text, so the latest-data rule that blocked it does not apply;
+    # the reminder and its @ both go out (before, the @ was dropped)
+    assert _verdict(template, family_text=True) == (True, "", True)
+    assert spec["kind"] == "textV2"
+    assert spec["message"]["text"] == template
 
 
 @pytest.mark.parametrize(
@@ -139,7 +142,13 @@ def test_a_one_off_reminder_whose_at_template_alone_is_blocked_goes_out_plain(
 
     spec = event_reminder.build_reminder_message_spec(_calendar_event("家長會", []), 1)
 
-    assert spec == {"kind": "text", "text": plain_text, "source_kind": "calendar_event", "source_ref": "E1"}
+    if _verdict(mention_text, family_text=True)[0]:
+        # 2026-12-22 計畫 B R2: only the latest-data rule blocked it, and that rule does not apply to family text:
+        # the @ stays
+        assert placeholder == "p1"
+        assert spec["kind"] == "mention" and spec["text"] == mention_text and spec["fallback_text"] == plain_text
+    else:
+        assert spec == {"kind": "text", "text": plain_text, "source_kind": "calendar_event", "source_ref": "E1"}
 
 
 # words the outbound validator reacts to, alone and next to the program's own date line
@@ -184,4 +193,4 @@ def test_calendar_template_and_plain_twin_get_the_same_verdict(monkeypatch, tmp_
                 # and whatever the builder hands over as textV2 goes out unchanged
                 spec = event_reminder.build_reminder_message_spec(event, offset)
                 if spec is not None and spec["kind"] == "textV2":
-                    assert _verdict(spec["message"]["text"]) == (True, "", True), case
+                    assert _verdict(spec["message"]["text"], family_text=True) == (True, "", True), case

@@ -1050,7 +1050,9 @@ def _prepare_outbound_text(text: str, *, source: str = "reply") -> str:
         prepared = render_image_reply(prepared) or ""
     if not prepared.strip():
         return ""
-    result = output_validator.validate_outbound_text(prepared)
+    result = output_validator.validate_outbound_text(
+        prepared, family_text=output_validator.is_family_text_source(source)
+    )
     if not result.ok:
         if source == "exercise_nudge":
             # 2026-10-28 (review R2 GP2 #4): the nudge is health text (a date and an item).  The
@@ -1075,7 +1077,9 @@ def _prepare_outbound_text(text: str, *, source: str = "reply") -> str:
 
 def _append_bot_turn(group_id: str, text: str, *, source: str = "bot_memory") -> None:
     """Store the validated user-visible bot text, not a blocked raw draft."""
-    safe_text = _prepare_outbound_text(text, source=source)
+    # a receipt is stored the way `_reply` sent it (2026-12-22, plan 第 1 輪 N9)
+    receipt = source == "bot_memory" and isinstance(text, line_mentions.AllowsMemberMention)
+    safe_text = _prepare_outbound_text(text, source="reply_receipt" if receipt else source)
     if safe_text:
         memory.append_turn(group_id, "bot", safe_text)
 
@@ -13929,6 +13933,10 @@ def _handle_calendar_query(
     # （pending drain 會跑 local LLM / vision_llm，CPU heavy 害 reply 慢 1 分鐘）
     # 行事曆查詢應該 < 5 秒回，piggyback 留給其他 reply 路徑做
     reply_text = _prepare_outbound_text(reply, source="calendar_query")
+    if not reply_text.strip():
+        # 2026-12-22：整則被送出前檢查擋掉時不呼叫 LINE（空訊息會被拒收 400，事件停在 processing），改成結案。
+        _complete_inbound_without_reply(event, group_id, reason="calendar query reply blocked")
+        return
     reply_text, message = _text_message_with_mentions(
         reply_text,
         validation_source="calendar_query_mentions",
@@ -13955,7 +13963,7 @@ def _handle_calendar_query(
         )
 
     memory.append_turn(group_id, "user", _labelled_turn(group_id, clean_text, event=event))
-    _append_bot_turn(group_id, reply)
+    _append_bot_turn(group_id, reply, source="calendar_query")
 
 
 class _RecentLink(NamedTuple):
@@ -15836,9 +15844,11 @@ def _handle_media_via_quote(
         if _is_quota_error(e):
             _mark_quota_exhausted()
             logger.warning("gemini chat (quoted-%s) quota exhausted", media_name)
+            # 2026-12-22：照舊不回，但要結案（以前停在 processing）
+            _complete_inbound_without_reply(event, group_id, reason=f"quoted {media_name} quota exhausted")
         else:
             logger.exception("gemini chat (quoted-%s) failed: %s", media_name, e)
-            _reply(event.reply_token, _friendly_gemini_error(e), group_id=group_id)
+            _reply_gemini_failure(event, group_id, e)
         return
 
     memory.append_turn(
@@ -15976,6 +15986,143 @@ def _extract_office_text(data: bytes, file_name: str) -> str | None:
     except Exception as e:
         logger.warning("office extract failed (%s): %s", file_name, e)
     return None
+
+
+def _complete_inbound_without_reply(event, group_id: str, *, reason: str) -> bool:
+    """沒有字可回時把這則（或同一批）結案，不讓它停在 processing（2026-12-22）。
+
+    reply token 有登記時用登記表（同一批多則一起結）；沒有登記才用這則訊息的 id。"""
+    reply_token = getattr(event, "reply_token", None)
+    registered = False
+    if reply_token:
+        with _inbound_reply_lock:
+            registered = str(reply_token) in _inbound_reply_by_token
+    if registered:
+        completed = _mark_inbound_reply_completed_no_reply(reply_token)
+    else:
+        message_id = str(getattr(getattr(event, "message", None), "id", "") or "")
+        message_ids = [message_id] if message_id else None
+        completed = _mark_inbound_reply_completed_no_reply(
+            reply_token, group_id=group_id, message_ids=message_ids
+        )
+    if completed:
+        logger.info("%s; completed without LINE reply", reason)
+    else:
+        logger.warning("%s; silent terminal bookkeeping incomplete", reason)
+    return completed
+
+
+def _reply_gemini_failure(event, group_id: str, exc: Exception, file_name: str | None = None) -> None:
+    """Gemini 失敗後：有要說的（例如日額度用完）就回；沒有就結案（2026-12-22）。
+
+    以前直接 `_reply(token, _friendly_gemini_error(e))`：分鐘級 429、400 都是空字，`_reply("")` 不結案，
+    事件就停在 processing。"""
+    text = _friendly_gemini_error(exc, file_name)
+    if text.strip():
+        delivery: dict = {}
+        if not _reply(event.reply_token, text, group_id=group_id, primary_delivery=delivery) and delivery.get(
+            "suppressed"
+        ):
+            # `_reply` 擋下系統狀態句（例如日額度句）後只靠登記表結案；token 沒登記（超過 10 分鐘等）時
+            # 再用這則訊息的 id 結一次（重複結案沒有副作用）。plan 第 1 輪 R4。
+            _complete_inbound_without_reply(event, group_id, reason="gemini failure text suppressed")
+        return
+    _complete_inbound_without_reply(
+        event, group_id, reason=f"gemini failure ({type(exc).__name__}) with nothing to say"
+    )
+
+
+def _pdf_text_prompt(data: bytes, file_name: str) -> tuple[str | None, int, int]:
+    """pypdf 抽前 30 頁文字，組成給模型的提示；回 (提示, 總頁數, 抽到的字數)。
+
+    抽不到字（掃描檔）回 (None, 總頁數, 0)；讀不懂的檔會丟例外，由呼叫端處理。給分鐘級 429 的 Claude 路徑
+    （2026-12-22）用；提示和日額度用完的本機路徑（_handle_file_message 裡 `_quota_exhausted()` 那段）逐字相同，
+    那段照計畫 B v2 不動，兩邊要一起改。prompt 把檔名放在最後，開頭明確指示，避免模型用空話開頭（規則 0）。"""
+    from pypdf import PdfReader
+    import io
+
+    reader = PdfReader(io.BytesIO(data))
+    total_pages = len(reader.pages)
+    content = "\n".join(
+        (p.extract_text() or "") for p in reader.pages[:30]
+    )
+    if not content.strip():
+        return None, total_pages, 0
+    content = content[:_TEXT_CHAR_LIMIT]
+    page_note = (
+        f"（PDF 共 {total_pages} 頁，只看前 30 頁）"
+        if total_pages > 30 else ""
+    )
+    prompt_text = (
+        "請根據以下 PDF 內容做分析回應，用繁體中文，"
+        "第一句必須是具體判斷或結論，"
+        "不要以「使用者」「我看到」「咪寶」「這份檔案」等空話開頭。\n\n"
+        f"--- PDF 內容開始 ---\n{content}\n--- PDF 內容結束 ---\n\n"
+        f"[檔名：{file_name}]{page_note}"
+    )
+    return prompt_text, total_pages, len(content)
+
+
+def _claude_only_chat(user_input, context, facts, pnotes=None) -> str | None:
+    """只試 Claude 一次，不退回 Gemini（2026-12-22，給剛被 Gemini 429 擋下的 PDF 用）。
+
+    None＝Claude 沒有回（額度閘門關著、失敗、不支援）；""＝Claude 選擇不說。其餘照 `_llm_chat` 的
+    Claude 分支處理（同一道 `_guard_generated_reply`）。"""
+    reply_provenance.reset()
+    try:
+        from claude_client import chat as claude_chat
+
+        claude_reply = claude_chat(user_input, context, facts, pnotes)
+    except Exception as e:
+        logger.warning("Claude-only route failed: %s", e)
+        return None
+    if claude_reply is None:
+        return None
+    if not claude_reply.strip():
+        reply_provenance.mark_dropped()
+        return ""
+    return _guard_generated_reply(claude_reply, user_input, context=context, facts=facts)
+
+
+def _reply_pdf_via_claude(
+    event, group_id: str, msg, data: bytes, file_name: str, mime_type: str, context, facts, pnotes
+) -> None:
+    """Gemini 分鐘級 429 時的 PDF（2026-12-22，Andrew 選「文字 PDF 走 Claude」）。
+
+    文字 PDF：抽出的文字送 Claude 一次；有回就照一般 PDF 成功的方式存檔、回覆。掃描 PDF（抽不到字）、
+    抽字失敗、Claude 沒回或選擇不說：不回、結案。不做圖片分析、不查網路。"""
+    reply_text = None
+    try:
+        prompt_text, total_pages, content_chars = _pdf_text_prompt(data, file_name)
+    except Exception as e:
+        logger.warning("pdf text extraction for Claude failed: %s", e)
+        prompt_text, total_pages, content_chars = None, 0, 0
+    if prompt_text is not None:
+        with _thinking_indicator(group_id):
+            reply_text = _claude_only_chat(prompt_text, context, facts, pnotes)
+        logger.info(
+            "file pdf claude fallback: %s -> %d pages, %d chars text, reply %d chars",
+            file_name, total_pages, content_chars, len(reply_text or ""),
+        )
+    else:
+        logger.info("file pdf claude fallback: %s has no text layer; not analysed", file_name)
+    if not (reply_text and reply_text.strip()):
+        _complete_inbound_without_reply(event, group_id, reason="pdf rate limited and nothing to say")
+        return
+    memory.log_raw_message_meta(
+        group_id,
+        msg.id,
+        media_type="file",
+        mime_type=mime_type,
+        file_name=file_name,
+        description=reply_text,
+    )
+    memory.append_turn(
+        group_id, "user", _labelled_turn(group_id, f"[file: {file_name}]", event=event)
+    )
+    _append_bot_turn(group_id, reply_text)
+    _maybe_extract_facts(group_id)
+    _reply(event.reply_token, reply_text, group_id=group_id)
 
 
 def _handle_file_message(event: MessageEvent, group_id: str) -> None:
@@ -16157,13 +16304,15 @@ def _handle_file_message(event: MessageEvent, group_id: str) -> None:
         except Exception as e:
             if _is_quota_error(e):
                 _mark_quota_exhausted()
+            elif mime_type == "application/pdf" and _is_gemini_rate_limited(e):
+                # 2026-12-22（Andrew 選「文字 PDF 走 Claude」）：分鐘級 429 時文字 PDF 改送 Claude 一次、不再打
+                # 剛回 429 的 Gemini；掃描 PDF 或 Claude 沒回就不回、結案（不做圖片分析、不查網路）。
+                logger.warning("gemini chat (file-native) rate limited; trying Claude for the PDF text")
+                _reply_pdf_via_claude(event, group_id, msg, data, file_name, mime_type, context, facts, pnotes)
+                return
             else:
                 logger.exception("gemini chat (file-native) failed: %s", e)
-            _reply(
-                event.reply_token,
-                _friendly_gemini_error(e, file_name),
-                group_id=group_id,
-            )
+            _reply_gemini_failure(event, group_id, e, file_name)
             return
         memory.log_raw_message_meta(
             group_id,
@@ -16215,9 +16364,7 @@ def _handle_file_message(event: MessageEvent, group_id: str) -> None:
             logger.warning("gemini chat (file) quota exhausted")
         else:
             logger.exception("gemini chat (file) failed: %s", e)
-        _reply(
-            event.reply_token, _friendly_gemini_error(e, file_name), group_id=group_id
-        )
+        _reply_gemini_failure(event, group_id, e, file_name)
         return
 
     memory.log_raw_message_meta(
@@ -18132,6 +18279,24 @@ def _is_quota_error(e: Exception) -> bool:
     )
 
 
+_HTTP_429_PREFIX_RE = re.compile(r"\s*429\b")
+
+
+def _is_gemini_rate_limited(e: Exception) -> bool:
+    """任何 Gemini 429（分鐘級或日額度；2026-12-22）。
+
+    先看錯誤物件的 code／status（google-genai 的 APIError 有），沒有才看文字開頭的「429」或
+    RESOURCE_EXHAUSTED；不在整段文字裡找「429」（token 數、編號也可能含 429）。"""
+    code = getattr(e, "code", None)
+    if isinstance(code, int) and not isinstance(code, bool):
+        return code == 429
+    status = getattr(e, "status", None)
+    if isinstance(status, str) and status:
+        return status == "RESOURCE_EXHAUSTED"
+    text = str(e)
+    return bool(_HTTP_429_PREFIX_RE.match(text)) or "RESOURCE_EXHAUSTED" in text
+
+
 def _is_line_retry_key_conflict(e: Exception) -> bool:
     """LINE 409 means the deterministic retry-key request was accepted before."""
     status = getattr(e, "status", None) or getattr(e, "status_code", None)
@@ -18183,7 +18348,7 @@ def _is_definite_reply_token_error(e: Exception) -> bool:
 def _friendly_gemini_error(e: Exception, file_name: str | None = None) -> str:
     """把 google-genai SDK 的錯誤翻成使用者友善訊息。"""
     err_str = str(e)
-    if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+    if _is_gemini_rate_limited(e):
         # 日額度爆 (RequestsPerDay)
         if "PerDay" in err_str or "free_tier_requests" in err_str:
             return _quota_exhausted_message()
@@ -18192,7 +18357,9 @@ def _friendly_gemini_error(e: Exception, file_name: str | None = None) -> str:
     if "401" in err_str or "403" in err_str:
         return "Gemini API key 有問題,請檢查設定。"
     if "400" in err_str:
-        return f"Gemini 說這個輸入有問題:{err_str[:200]}"
+        # 2026-12-22（Andrew：一起修）：錯誤原文是內部訊息，不送進群組；呼叫端沒有字可回時結案。
+        logger.warning("gemini rejected the input (400): %s", err_str[:200])
+        return ""
     if (
         "500" in err_str
         or "503" in err_str
@@ -25127,7 +25294,9 @@ def _reply(
         return False
     # Markdown → LINE 純文字，並在 LINE API 呼叫前做最後 factual-safety gate。
     user_rejected_primary = _is_user_rejected_degraded_outbound(text)
-    text = _prepare_outbound_text(text, source="reply")
+    # 2026-12-22（plan 第 1 輪 R1）：回條（AllowsMemberMention，格式器組出的字）照家人文字檢查，
+    # 不然「已設定提醒：帶最新資料 3 份…」整則不回，家人不知道提醒已建立。
+    text = _prepare_outbound_text(text, source="reply_receipt" if allow_member_mention else "reply")
     primary_suppressed = not bool(text and text.strip())
     # LINE 單則訊息上限 5000 字；在截斷前先預留 footer 空間
     footer = _get_quota_footer()
@@ -25305,8 +25474,7 @@ def _reply(
                             int(confirmation["confirmation_id"]),
                             str(confirmation["claim_token"]),
                         )
-                        pending_confirmation_claims.append(claim)
-                        _confirmation_text, confirmation_message = (
+                        confirmation_text, confirmation_message = (
                             _text_message_with_mentions(
                                 confirmation["text"],
                                 validation_source="reminder_confirmation_mentions",
@@ -25316,6 +25484,19 @@ def _reply(
                                 allow_member_mention=True,
                             )
                         )
+                        if not confirmation_text.strip():
+                            # 2026-12-22：被送出前檢查擋成空字的回條不放進這批（空訊息會讓 LINE 拒收整批）。
+                            # 它永遠送不出去，照「LINE 一直拒收」的做法標成放棄，不再領取。
+                            try:
+                                memory.give_up_reminder_confirmations(group_id, [claim])
+                            except Exception as give_up_error:
+                                logger.warning(
+                                    "empty reminder confirmation give-up failed: %s",
+                                    give_up_error,
+                                )
+                            logger.warning("reminder confirmation blocked; not sent group=%s", group_id)
+                            continue
+                        pending_confirmation_claims.append(claim)
                         messages_to_send.append(confirmation_message)
                         message_reminder_refs.append(None)
                         riders.append(

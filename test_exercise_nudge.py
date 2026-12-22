@@ -942,7 +942,7 @@ def test_the_validator_log_site_never_prints_the_nudge_sentence(on, monkeypatch,
     every message kind but the nudge, whose text is health text: reason code only."""
     sentence = "@爸爸\n上次聽到你去散步是 10/16，這幾天有空的話出去走走吧～"
     blocked = output_validator.ValidationResult(ok=False, text="", reason="internal_trace_leak")
-    monkeypatch.setattr(output_validator, "validate_outbound_text", lambda _text: blocked)
+    monkeypatch.setattr(output_validator, "validate_outbound_text", lambda _text, **_kwargs: blocked)
     caplog.set_level(logging.DEBUG)
 
     assert main._prepare_outbound_text(sentence, source="exercise_nudge") == ""

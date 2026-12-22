@@ -1200,7 +1200,7 @@ def test_micro_coverage():
     # _friendly_gemini_error with "400" → line 1834
     e400 = Exception("400 Bad Request invalid input")
     result = main._friendly_gemini_error(e400)
-    check("_friendly_gemini_error 400 → 含問題描述", "輸入有問題" in result)
+    check("_friendly_gemini_error 400 → 不送字（2026-12-22 計畫 B：錯誤原文不進群組）", result == "")
 
     # _friendly_gemini_error 500/503 → line 1835-1838
     e500 = Exception("500 internal server error")

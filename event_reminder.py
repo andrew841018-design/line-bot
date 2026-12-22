@@ -135,6 +135,8 @@ def _post_result(
             ok_statuses=(200, 409),
             fallback_token=token,
             sent_message_ids=sent_message_ids,
+            # 2026-12-22：行事曆提醒是家人建立的行程，第二層檢查也當家人文字（見 output_validator.FAMILY_TEXT_SOURCES）
+            validation_source="event_reminder",
         )
         try:
             import memory
@@ -349,7 +351,9 @@ def build_reminder_message_spec(
         if allow_mention and cfg["mention_text"] and cfg["user_id"]:
             # 2026-11-13: when the @ template alone is blocked or emptied, the @ goes and the reminder
             # (plain_text, checked above) does not -- it used to become the blocked sentence or nothing.
-            mention_check = output_validator.validate_outbound_text(cfg["mention_text"])
+            mention_check = output_validator.validate_outbound_text(
+                cfg["mention_text"], family_text=output_validator.is_family_text_source("event_reminder")
+            )
             if not mention_check.ok or mention_check.text != cfg["mention_text"]:
                 logger.info(
                     "one-off event reminder @ dropped: the template got another verdict (%s)",
@@ -396,7 +400,9 @@ def build_reminder_message_spec(
         # differs from the plain twin's (resolved {p1} first, unresolved names after them), so it
         # can get another verdict and go out as the blocked sentence.  Then the @ goes, the
         # reminder does not.  Reason only in the log: never the family's words.
-        template_check = output_validator.validate_outbound_text(message["text"])
+        template_check = output_validator.validate_outbound_text(
+            message["text"], family_text=output_validator.is_family_text_source("event_reminder")
+        )
         if not template_check.ok or template_check.text != message["text"]:
             logger.info(
                 "event reminder @ dropped: the template got another verdict (%s)",

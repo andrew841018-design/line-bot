@@ -42,6 +42,10 @@ def _push_to_line(group_id: str, text: str) -> None:
     cfg = line_configuration()
     # LINE 單則上限 5000,留點 margin
     text = validate_push_text(text, source="weekly_review")[:4900]
+    if not text.strip():
+        # 2026-12-22：被送出前檢查擋成空字就不送（空訊息會被 LINE 拒收），只記一行。
+        logger.warning("weekly review push blocked by outbound validation; not sent")
+        return
     with ApiClient(cfg) as api_client:
         MessagingApi(api_client).push_message(
             PushMessageRequest(

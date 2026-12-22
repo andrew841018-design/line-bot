@@ -48,6 +48,10 @@ def _push(group_id: str, text: str, max_retries: int = 3) -> None:
       - 5xx / network：exponential backoff (1s/2s/4s) 重試
     """
     text = validate_push_text(text, source="feedback_push")
+    if not text.strip():
+        # 2026-12-22：被送出前檢查擋成空字就不送（空訊息會被 LINE 拒收），只記一行。
+        logger.warning("feedback push blocked by outbound validation; not sent")
+        return
     cfg = line_configuration()
     last_exc: Exception | None = None
     for attempt in range(max_retries):

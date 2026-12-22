@@ -24,20 +24,82 @@ class ValidationResult:
     reason: str = ""
 
 
-_STALE_TIME_SAFE_TEXT = (
-    "這則回覆在送出前被擋下：它使用了過期的年份基準。"
-    "請重新問一次，我會以目前台灣時間重新查證。"
+# 2026-12-22（ops/state/line_bot_reply_fixes_20261220）：這三條擋下時不再送「這則回覆在送出前被擋下…」，
+# 和其他規則一樣不送字（送出端各自結案或略過）。家人自己寫、由程式照模板組出的文字不套這三條，見
+# FAMILY_TEXT_SOURCES。
+_STALE_TIME_SAFE_TEXT = ""
+
+_INTERNAL_SOURCE_SAFE_TEXT = ""
+
+_UNVERIFIED_CURRENT_DATA_SAFE_TEXT = ""
+
+# 送出前檢查的來源分兩類（2026-12-22，計畫 B；改這兩份清單＝改信任邊界，要同時改
+# test_family_text_outbound.py 的清單與白名單，並送審查）：
+# - FAMILY_TEXT_SOURCES：程式的模板把群組裡家人講的事組成提醒、回條、行事曆清單送出（提醒事項由模型從群組訊息
+#   抽取，行事曆與待辦由家人建立），不是模型對外的事實宣稱。「最新資料」「完整資料」「移民管理局」＋日期這類字
+#   常出現在家人的提醒裡，套「未查證的現況資料」等三條規則只會把提醒擋掉。接受的風險：群組裡轉傳的內容（例如
+#   轉傳的公告）被抽成提醒時，這三條不會擋它。其餘規則（內部推理外洩、空殼回覆…）照擋。
+# - MODEL_TEXT_SOURCES：模型回覆、或內容可能含模型文字的路徑，三條規則照跑。
+FAMILY_TEXT_SOURCES = frozenset(
+    {
+        "reminder_push",
+        "reminder_push_piggyback_mentions",
+        "reminder_confirmation_mentions",
+        "event_reminder",
+        "event_reminder_sdk",
+        "calendar_query",
+        "calendar_query_mentions",
+        "todo",
+        "anniversary",
+        # `_reply` 收到 line_mentions.AllowsMemberMention（回條格式器組出的字，契約上不包模型回覆）時用這個
+        "reply_receipt",
+    }
 )
 
-_INTERNAL_SOURCE_SAFE_TEXT = (
-    "這則回覆在送出前被擋下：它把模型知識截止或內部資料庫當成來源。"
-    "請重新問一次，我會改用可查證來源回答。"
+MODEL_TEXT_SOURCES = frozenset(
+    {
+        # 預設值（呼叫端沒寫 source 時）
+        "reply",
+        "bot_memory",
+        "line_push_client",
+        "push_messages",
+        "push",
+        "text_message_with_mentions",
+        # 模型回覆與待送佇列
+        "reply_mentions",
+        "reply_piggyback_mentions",
+        "reply_push_fallback_mentions",
+        "pending_push",
+        "pending_push_mentions",
+        "pending_peek",
+        "legacy_pending_piggyback",
+        "legacy_pending_image_piggyback",
+        "legacy_pending_file_piggyback",
+        "one_shot_reply",
+        "process_pending_media",
+        "feedback_push",
+        "process_feedback",
+        "weekly_review",
+        # 運動提醒：被擋就整則丟掉（main._exercise_nudge_message），照一般回覆的規則檢查
+        "exercise_nudge",
+    }
 )
 
-_UNVERIFIED_CURRENT_DATA_SAFE_TEXT = (
-    "這則回覆在送出前被擋下：它宣稱最新或官方統計，但缺少來源或資料日期。"
-    "請重新問一次，我會改用官方來源查證後回答。"
-)
+# 健康推播（parent_health.<kind>）在 parent_health._push_group 自己先用一般規則檢查過；這裡照模型文字處理，
+# 行為和改動前相同。
+_MODEL_TEXT_SOURCE_PREFIXES = ("parent_health.",)
+
+
+def is_family_text_source(source: str | None) -> bool:
+    return str(source or "") in FAMILY_TEXT_SOURCES
+
+
+def source_is_classified(source: str | None) -> bool:
+    value = str(source or "")
+    if value in FAMILY_TEXT_SOURCES or value in MODEL_TEXT_SOURCES:
+        return True
+    return any(value.startswith(prefix) for prefix in _MODEL_TEXT_SOURCE_PREFIXES)
+
 
 _YOUTUBE_LINK_FAILURE_SAFE_TEXT = ""
 
@@ -294,10 +356,69 @@ def _stale_current_year_reason(text: str, *, now: datetime) -> str:
     return ""
 
 
+# 2026-12-22（計畫 B v2 Bug 1 第 3 點）：「沒有附官方資料」是說沒有，不是宣稱有。命中詞前面緊接著
+# 「沒有／沒／未＋附、附上、提供、找到、查到、看到、引用」或「查不到／找不到」，中間可夾一兩個「任何、相關、
+# 最新、具體、可靠的」，才算否定。
+_NEGATION_TAIL_RE = re.compile(
+    r"(?:(?:沒有|沒|未)(?:附上|附|提供|找到|查到|看到|引用)|查不到|找不到)"
+    r"(?:任何|相關|最新|具體|可靠的){0,2}$"
+)
+# 否定詞前面是這些就不算否定：有沒有、是不是、並非沒有、不是沒有。
+_NEGATION_CANCELLERS = ("有", "是", "非", "不")
+# 同一子句裡、否定詞前面任何位置出現這些反問或雙重否定的詞，也不算否定（plan 第 1 輪 R5：「難道沒有查到官方
+# 統計？去年就有 3 萬人」「誰說沒有找到官方統計，3 萬人」）。清單補不完，剩下的照擋（寧可多擋）。
+_RHETORICAL_RE = re.compile(
+    r"難道|誰說|豈|絕非|不可能|怎麼會|怎會|哪有|並不是|並非|不是|不會|有沒有|是不是|有無"
+)
+_QUESTION_END = ("？", "?")
+# 「沒有附官方資料或最新統計」：第二個命中詞和前一個否定的命中詞只隔一個並列詞時，沿用前一個否定。
+_COORDINATOR_RE = re.compile(r"^(?:或是|或者|或|和|與|及|、)$")
+# 子句的邊界（同一子句在命中詞後面還有數字主張，就不算單純說沒有）。
+_CLAUSE_BOUNDARY_RE = re.compile(r"[，,。！？!?；;\n]")
+
+
+def _clause_bounds(text: str, start: int, end: int) -> tuple[int, int]:
+    """The clause around text[start:end]: from after the previous boundary to the next boundary."""
+    clause_start = 0
+    for boundary in _CLAUSE_BOUNDARY_RE.finditer(text, 0, start):
+        clause_start = boundary.end()
+    next_boundary = _CLAUSE_BOUNDARY_RE.search(text, end)
+    clause_end = next_boundary.start() if next_boundary else len(text)
+    return clause_start, clause_end
+
+
+def _claims_current_or_official_data(folded: str) -> bool:
+    """True when at least one 「最新資料／官方統計…」 in the text is not just saying there is none."""
+    previous_negated_end: int | None = None
+    for hit in _HIGH_RISK_CURRENT_DATA_RE.finditer(folded):
+        clause_start, clause_end = _clause_bounds(folded, hit.start(), hit.end())
+        prefix = folded[clause_start:hit.start()]
+        negated = False
+        tail = _NEGATION_TAIL_RE.search(prefix)
+        if tail is not None:
+            before_negation = prefix[: tail.start()]
+            negated = not before_negation.endswith(_NEGATION_CANCELLERS) and not _RHETORICAL_RE.search(
+                before_negation
+            )
+        elif previous_negated_end is not None and previous_negated_end >= clause_start:
+            between = folded[previous_negated_end:hit.start()].strip()
+            negated = bool(_COORDINATOR_RE.match(between))
+        if negated:
+            rest_of_clause = folded[hit.end():clause_end]
+            if _NUMERIC_FACT_RE.search(rest_of_clause):
+                negated = False
+            elif folded[clause_end:clause_end + 1] in _QUESTION_END:
+                negated = False  # 「沒有查到官方統計？」是反問，不是說沒有
+        if not negated:
+            return True
+        previous_negated_end = hit.end()
+    return False
+
+
 def _high_risk_current_data_without_verification(text: str) -> bool:
     folded = _fold_width_digits(text)
     return (
-        bool(_HIGH_RISK_CURRENT_DATA_RE.search(folded))
+        _claims_current_or_official_data(folded)
         and bool(_NUMERIC_FACT_RE.search(folded))
         and not bool(_VERIFICATION_HINT_RE.search(folded))
     )
@@ -358,7 +479,9 @@ def _internal_trace_reply(text: str) -> bool:
     return sum(1 for marker in markers if marker in head) >= 2
 
 
-def validate_outbound_text(text: str, *, now: datetime | None = None) -> ValidationResult:
+def validate_outbound_text(
+    text: str, *, now: datetime | None = None, family_text: bool = False
+) -> ValidationResult:
     """Validate a LINE-bound text message.
 
     The validator blocks only patterns that are highly likely to be harmful or
@@ -367,6 +490,10 @@ def validate_outbound_text(text: str, *, now: datetime | None = None) -> Validat
     deflection text, short bot-as-human check-in commitments, and generic
     filler that does not add concrete help.  It does not attempt to prove every
     fact in arbitrary prose.
+
+    ``family_text``: the text is something the family wrote, put together by a template (see
+    FAMILY_TEXT_SOURCES).  The stale-year, internal-source and unverified-current-data rules are model
+    claims checks and do not apply to it; every other rule does.
     """
     original = text or ""
     if not original.strip():
@@ -387,11 +514,11 @@ def validate_outbound_text(text: str, *, now: datetime | None = None) -> Validat
     if _youtube_link_failure_without_context(original):
         return ValidationResult(ok=False, text="", reason="youtube_link_failure")
 
-    reason = _stale_current_year_reason(original, now=runtime)
+    reason = "" if family_text else _stale_current_year_reason(original, now=runtime)
     if reason:
         return ValidationResult(ok=False, text=_STALE_TIME_SAFE_TEXT, reason=reason)
 
-    if _INTERNAL_SOURCE_RE.search(_fold_width_digits(original)):
+    if not family_text and _INTERNAL_SOURCE_RE.search(_fold_width_digits(original)):
         return ValidationResult(
             ok=False,
             text=_INTERNAL_SOURCE_SAFE_TEXT,
@@ -412,7 +539,7 @@ def validate_outbound_text(text: str, *, now: datetime | None = None) -> Validat
             reason="low_value_helpless_reply",
         )
 
-    if _high_risk_current_data_without_verification(original):
+    if not family_text and _high_risk_current_data_without_verification(original):
         return ValidationResult(
             ok=False,
             text=_UNVERIFIED_CURRENT_DATA_SAFE_TEXT,

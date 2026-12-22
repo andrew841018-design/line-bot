@@ -90,8 +90,7 @@ def test_prepare_outbound_text_blocks_stale_date_before_line_api(monkeypatch):
         source="regression",
     )
 
-    assert "過期的年份基準" in prepared
-    assert "2024年" not in prepared
+    assert prepared == ""  # 2026-12-22 計畫 B：擋下的回覆不送任何字（以前換成一句內部說明）
 
 
 def test_prepare_outbound_text_keeps_normal_local_status(monkeypatch):
@@ -116,10 +115,7 @@ def test_blocked_outbound_text_is_not_stored_as_raw_bot_memory(monkeypatch):
         source="regression_memory",
     )
 
-    assert len(stored) == 1
-    assert stored[0][:2] == ("GRP001", "bot")
-    assert "過期的年份基準" in stored[0][2]
-    assert "2024年" not in stored[0][2]
+    assert stored == []  # 2026-12-22 計畫 B：擋下的回覆沒有送出，也不進記憶（原文更不會）
 
 
 def test_build_quoted_block_includes_media_description():

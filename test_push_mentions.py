@@ -267,10 +267,10 @@ def test_a_blank_text_never_becomes_a_bare_ping():
 def test_a_template_the_validator_blocks_is_todays_call(monkeypatch):
     real = output_validator.validate_outbound_text
 
-    def picky(text):
+    def picky(text, **kwargs):
         if str(text).startswith("{"):
             return SimpleNamespace(ok=False, text="", reason="test_block")
-        return real(text)
+        return real(text, **kwargs)
 
     monkeypatch.setattr(output_validator, "validate_outbound_text", picky)
     session = FakeSession(200)

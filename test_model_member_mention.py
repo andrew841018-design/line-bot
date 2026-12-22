@@ -880,10 +880,12 @@ MAY_PING_A_MEMBER = {
     # reminder_extract_claude (2026-11-14): a guard that refuses a model's action naming members the
     # message does not name; it only reads names, and never marks or sends anything.
     'reminder_extract_claude._check_action calls mention_names': 2,
-    # the marks (a class under AllowsMemberMention is one too) and the one place they are read
+    # the marks (a class under AllowsMemberMention is one too) and the places they are read
     'line_mentions.AllowsAllMention is a member mark': 1,
     'main.ReminderReceipt is a member mark': 1,
     'main._reply reads a member mark': 2,  # the member flag and the @all flag
+    # 2026-12-22 計畫 B N9: stores a receipt the way `_reply` sent it (picks the receipt source); sends nothing
+    'main._append_bot_turn reads a member mark': 1,
     # polls and receipts the program put together
     'family_poll.format_created_reply marks a text for members (AllowsAllMention)': 1,
     'family_poll.format_nudge_reply marks a text for members (AllowsAllMention)': 1,

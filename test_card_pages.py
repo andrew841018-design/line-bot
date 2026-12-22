@@ -1088,7 +1088,7 @@ def test_the_filter_is_installed_once_and_survives_uvicorn_logging_setup(tmp_pat
 def test_a_blocked_reply_preview_never_logs_a_card_token(monkeypatch, caplog):
     monkeypatch.setattr(
         main.output_validator, "validate_outbound_text",
-        lambda text: SimpleNamespace(ok=False, text="", reason="synthetic"),
+        lambda text, **_kwargs: SimpleNamespace(ok=False, text="", reason="synthetic"),
     )
     text = f"看這個 {BASE}/card/{'t' * 22} 很清楚"
     assert main._prepare_outbound_text(text) == ""

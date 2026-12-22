@@ -40,6 +40,10 @@ def _is_quota_error(e: Exception) -> bool:
 
 def _push(group_id: str, text: str) -> None:
     text = validate_push_text(text, source="process_feedback")
+    if not text.strip():
+        # 2026-12-22：被送出前檢查擋成空字就不送（空訊息會被 LINE 拒收），只記一行。
+        logger.warning("process feedback push blocked by outbound validation; not sent")
+        return
     cfg = line_configuration()
     with ApiClient(cfg) as api_client:
         MessagingApi(api_client).push_message(

@@ -65,8 +65,13 @@ def line_configuration(fallback_token: str | None = None):
 
 
 def validate_push_text(text: str, *, source: str = "line_push_client") -> str:
-    """Return LINE-bound text or a safe replacement if validation blocks it."""
-    result = output_validator.validate_outbound_text(text or "")
+    """Return LINE-bound text, or "" when validation blocks it.
+
+    ``source`` decides whether the text is the family's own words (output_validator.FAMILY_TEXT_SOURCES,
+    2026-12-22): those skip the three model-claim rules."""
+    result = output_validator.validate_outbound_text(
+        text or "", family_text=output_validator.is_family_text_source(source)
+    )
     if not result.ok:
         logger.warning(
             "outbound push validation blocked source=%s reason=%s preview=%r",
@@ -116,8 +121,13 @@ def push_messages(
     ok_statuses: tuple[int, ...] = (200,),
     fallback_token: str | None = None,
     sent_message_ids: list[str] | None = None,
+    validation_source: str = "push_messages",
 ) -> bool:
-    """Push LINE messages and raise LinePushError on non-accepted responses."""
+    """Push LINE messages and raise LinePushError on non-accepted responses.
+
+    ``validation_source``: the caller's source for the second outbound check (2026-12-22). A family
+    reminder checked as the family's words at its own layer must not be blocked again here as a model
+    reply."""
     import requests
 
     group_id = (to or "").strip()
@@ -135,7 +145,7 @@ def push_messages(
     if retry_key:
         headers["X-Line-Retry-Key"] = retry_key
 
-    validated_messages = _validated_messages(messages, source="push_messages")
+    validated_messages = _validated_messages(messages, source=validation_source)
     if not validated_messages:
         logger.info("LINE push skipped because all messages were suppressed group=%s", group_id)
         raise LinePushError(
@@ -306,8 +316,9 @@ def push_text_with_mentions(
                 line_mentions.text_with_plain_mentions(body, kept), _PUSH_TEXT_LIMIT
             )
             blocked = []
+            family_text = output_validator.is_family_text_source(source)
             for candidate in (body, message["text"], plain_text):
-                result = output_validator.validate_outbound_text(candidate)
+                result = output_validator.validate_outbound_text(candidate, family_text=family_text)
                 if not result.ok or result.text != candidate:
                     blocked.append(str(result.reason or "changed"))
             if blocked:
@@ -327,10 +338,17 @@ def push_text_with_mentions(
             timeout=timeout,
             ok_statuses=_PUSH_OK,
             session=session,
+            validation_source=source,
         )
     try:
         return push_messages(
-            to, [template], retry_key=retry_key, timeout=timeout, ok_statuses=_PUSH_OK, session=session
+            to,
+            [template],
+            retry_key=retry_key,
+            timeout=timeout,
+            ok_statuses=_PUSH_OK,
+            session=session,
+            validation_source=source,
         )
     except LinePushError as exc:
         import line_errors
@@ -346,6 +364,7 @@ def push_text_with_mentions(
         timeout=timeout,
         ok_statuses=_PUSH_OK,
         session=session,
+        validation_source=source,
     )
 
 
