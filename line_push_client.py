@@ -35,6 +35,13 @@ class LinePushError(RuntimeError):
         self.response_text = response_text
 
 
+class LinePushSuppressed(LinePushError):
+    """Every message was blocked by the outbound check, so nothing was sent (2026-12-22).
+
+    A LinePushError subclass, so existing ``except LinePushError`` handlers still catch it; callers
+    that keep a draft for retry can tell "blocked, retrying will not help" from a failed delivery."""
+
+
 def line_access_token(fallback_token: str | None = None) -> str:
     """Return a LINE token for push calls, preferring the refreshed cache."""
     try:
@@ -148,7 +155,7 @@ def push_messages(
     validated_messages = _validated_messages(messages, source=validation_source)
     if not validated_messages:
         logger.info("LINE push skipped because all messages were suppressed group=%s", group_id)
-        raise LinePushError(
+        raise LinePushSuppressed(
             "all LINE push messages were suppressed by outbound validation",
             status_code=400,
         )

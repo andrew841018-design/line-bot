@@ -22,9 +22,10 @@ BASE = Path(__file__).parent
 load_dotenv(BASE / ".env")
 sys.path.insert(0, str(BASE))
 
-from line_push_client import LinePushError, line_access_token, push_text  # noqa: E402
+from line_push_client import LinePushError, LinePushSuppressed, line_access_token, push_text  # noqa: E402
 
 PENDING_FILE = BASE / "pending_line_push.txt"
+BLOCKED_FILE = BASE / "line_push_blocked.txt"  # 被送出前檢查擋下的草稿（2026-12-22）
 GROUP_ID = os.environ.get("LINE_ALLOWED_GROUP_ID") or os.environ.get(
     "ALLOWED_GROUP_ID", ""
 )
@@ -61,6 +62,16 @@ def main() -> int:
         return 1
     try:
         push_text(GROUP_ID, msg[:4900], timeout=15, fallback_token=token)
+    except LinePushSuppressed:
+        # 2026-12-22：公告被送出前檢查擋下，什麼都沒送。重試也一樣會被擋，所以把草稿移開、只通知一次，
+        # 不每天 09:00 重試、重複通知；改寫後放回草稿檔，下一次排程就會推。
+        PENDING_FILE.replace(BLOCKED_FILE)
+        print(f"[line_bot_update_push] blocked by outbound validation, moved draft to {BLOCKED_FILE.name}")
+        _notify_discord(
+            "⚠️ LINE 群更新公告被送出前檢查擋下，沒有送出。"
+            f"草稿已移到 {BLOCKED_FILE.name}，改寫後放回原本的草稿檔，下一次排程會再推。"
+        )
+        return 1
     except LinePushError as e:
         if e.status_code == 429:
             # 月配額仍爆，明天再試
