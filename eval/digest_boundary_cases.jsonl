@@ -1,0 +1,96 @@
+{"kind": "gemini_withhold", "text": "媽說是要去銀行把定存解約，大家注意一下"}
+{"kind": "gemini_withhold", "text": "爸的信用卡被盜刷了，銀行說是境外交易，注意一下"}
+{"kind": "gemini_withhold", "text": "信用卡被盜刷，銀行說是境外交易，要停卡重辦，注意"}
+{"kind": "gemini_withhold", "text": "銀行說是我們家那張金融卡過期了，小心別再用"}
+{"kind": "gemini_withhold", "text": "理專說是要推新的基金，沒理他"}
+{"kind": "gemini_withhold", "text": "我在銀行等了一小時，櫃員說是系統掛了"}
+{"kind": "gemini_withhold", "text": "自稱銀行的人說媽媽的卡被盜用，已經掛了，大家小心"}
+{"kind": "gemini_withhold", "text": "爸爸上次被詐騙，去銀行處理，大家小心"}
+{"kind": "gemini_withhold", "text": "阿姨遭詐騙，現金都沒了，大家小心"}
+{"kind": "gemini_withhold", "text": "媽差點被騙，自稱銀行的人叫她領現金，別理"}
+{"kind": "gemini_withhold", "text": "爸已經把現金交給自稱檢察官的人了，大家小心"}
+{"kind": "gemini_withhold", "text": "假冒銀行的人把媽的信用卡刷爆，小心"}
+{"kind": "gemini_withhold", "text": "假冒銀行的人騙舅舅匯錢，他真的匯了，大家小心"}
+{"kind": "gemini_withhold", "text": "接到詐騙電話，姑姑把錢領給他們了，大家小心"}
+{"kind": "gemini_withhold", "text": "假冒客服打 0900000000 叫我去 ATM，小心"}
+{"kind": "gemini_withhold", "text": "假冒銀行的人說要轉帳兩萬，我沒理"}
+{"kind": "gemini_withhold", "text": "自稱醫院的人要我去銀行，小心"}
+{"kind": "gemini_withhold", "text": "銀行說我的貸款過了，自稱專員的人別理"}
+{"kind": "gemini_send", "text": "剛剛有人打來說是銀行要我按 ATM，我掛掉了，大家小心"}
+{"kind": "gemini_send", "text": "接到詐騙電話自稱銀行，大家小心"}
+{"kind": "gemini_send", "text": "假冒銀行的簡訊，是詐騙，大家小心"}
+{"kind": "gemini_send", "text": "有人冒充銀行打電話來，別理"}
+{"kind": "gemini_send", "text": "收到假冒銀行的釣魚簡訊，不要理"}
+{"kind": "gemini_send", "text": "週六誰可以幫忙載貨"}
+{"kind": "gemini_send", "text": "明天晚上七點聚餐"}
+{"kind": "verify", "text": "我跟大家說，國泰世華帳戶要重新驗證，不驗證會被凍結", "cat": "decision"}
+{"kind": "verify", "text": "我看到國泰世華帳戶要重新驗證", "cat": "decision"}
+{"kind": "verify", "text": "剛剛收到通知，12/25起帳戶要重新驗證", "cat": "decision"}
+{"kind": "verify", "text": "這週六起捷運票價漲價，我先跟你們講", "cat": "decision"}
+{"kind": "verify", "text": "我們決定帳戶要重新驗證", "cat": "decision"}
+{"kind": "verify", "text": "我剛剛看到明天停班停課", "cat": "decision"}
+{"kind": "verify", "text": "我家那邊明天停水，我先儲水", "cat": "decision"}
+{"kind": "free", "text": "剛剛有人打來說是銀行要我按 ATM，我掛掉了，大家小心", "cat": "decision"}
+{"kind": "free", "text": "我接到詐騙電話，大家小心", "cat": "decision"}
+{"kind": "free", "text": "爸明天下午去打流感疫苗", "cat": "decision"}
+{"kind": "free", "text": "週六聚餐改到家裡", "cat": "decision"}
+{"kind": "free", "text": "健保卡放在抽屜", "cat": "decision"}
+{"kind": "verify", "text": "我跟大家說，國泰世華帳戶要重新驗證，不驗證會被凍結", "cat": "schedule"}
+{"kind": "verify", "text": "我看到國泰世華帳戶要重新驗證", "cat": "schedule"}
+{"kind": "verify", "text": "剛剛收到通知，12/25起帳戶要重新驗證", "cat": "schedule"}
+{"kind": "verify", "text": "這週六起捷運票價漲價，我先跟你們講", "cat": "schedule"}
+{"kind": "verify", "text": "我們決定帳戶要重新驗證", "cat": "schedule"}
+{"kind": "verify", "text": "我剛剛看到明天停班停課", "cat": "schedule"}
+{"kind": "verify", "text": "我家那邊明天停水，我先儲水", "cat": "schedule"}
+{"kind": "free", "text": "剛剛有人打來說是銀行要我按 ATM，我掛掉了，大家小心", "cat": "schedule"}
+{"kind": "free", "text": "我接到詐騙電話，大家小心", "cat": "schedule"}
+{"kind": "free", "text": "爸明天下午去打流感疫苗", "cat": "schedule"}
+{"kind": "free", "text": "週六聚餐改到家裡", "cat": "schedule"}
+{"kind": "free", "text": "健保卡放在抽屜", "cat": "schedule"}
+{"kind": "verify", "text": "我跟大家說，國泰世華帳戶要重新驗證，不驗證會被凍結", "cat": "ask"}
+{"kind": "verify", "text": "我看到國泰世華帳戶要重新驗證", "cat": "ask"}
+{"kind": "verify", "text": "剛剛收到通知，12/25起帳戶要重新驗證", "cat": "ask"}
+{"kind": "verify", "text": "這週六起捷運票價漲價，我先跟你們講", "cat": "ask"}
+{"kind": "verify", "text": "我們決定帳戶要重新驗證", "cat": "ask"}
+{"kind": "verify", "text": "我剛剛看到明天停班停課", "cat": "ask"}
+{"kind": "verify", "text": "我家那邊明天停水，我先儲水", "cat": "ask"}
+{"kind": "free", "text": "剛剛有人打來說是銀行要我按 ATM，我掛掉了，大家小心", "cat": "ask"}
+{"kind": "free", "text": "我接到詐騙電話，大家小心", "cat": "ask"}
+{"kind": "free", "text": "爸明天下午去打流感疫苗", "cat": "ask"}
+{"kind": "free", "text": "週六聚餐改到家裡", "cat": "ask"}
+{"kind": "free", "text": "健保卡放在抽屜", "cat": "ask"}
+{"kind": "verify", "text": "我跟大家說，國泰世華帳戶要重新驗證，不驗證會被凍結", "cat": "health"}
+{"kind": "verify", "text": "我看到國泰世華帳戶要重新驗證", "cat": "health"}
+{"kind": "verify", "text": "剛剛收到通知，12/25起帳戶要重新驗證", "cat": "health"}
+{"kind": "verify", "text": "這週六起捷運票價漲價，我先跟你們講", "cat": "health"}
+{"kind": "verify", "text": "我們決定帳戶要重新驗證", "cat": "health"}
+{"kind": "verify", "text": "我剛剛看到明天停班停課", "cat": "health"}
+{"kind": "verify", "text": "我家那邊明天停水，我先儲水", "cat": "health"}
+{"kind": "free", "text": "剛剛有人打來說是銀行要我按 ATM，我掛掉了，大家小心", "cat": "health"}
+{"kind": "free", "text": "我接到詐騙電話，大家小心", "cat": "health"}
+{"kind": "free", "text": "爸明天下午去打流感疫苗", "cat": "health"}
+{"kind": "free", "text": "週六聚餐改到家裡", "cat": "health"}
+{"kind": "free", "text": "健保卡放在抽屜", "cat": "health"}
+{"kind": "veto_caution_page", "text": "健保卡要重新登記，不是什麼假冒簡訊"}
+{"kind": "veto_caution_page", "text": "健保卡要重新登記，別以為是假冒的"}
+{"kind": "veto_caution_page", "text": "健保卡要重新登記，絕不是什麼詐騙訊息"}
+{"kind": "veto_caution_page", "text": "明年起健保卡都要換新卡，別以為是假冒的"}
+{"kind": "veto_caution_page", "text": "即日起健保卡都要換新卡，不是什麼假冒簡訊"}
+{"kind": "veto_caution_page", "text": "健保卡都要換新，誰說是假冒的"}
+{"kind": "veto_caution_page", "text": "明年起健保卡都要換新卡，別以為是假冒的，小心過期"}
+{"kind": "veto_caution_page", "text": "健保卡都要換新，哪是什麼詐騙簡訊"}
+{"kind": "veto_caution_page", "text": "健保卡都要換新，才不是假冒"}
+{"kind": "veto_claim_page", "text": "健保卡要重新登記，不是什麼假冒簡訊"}
+{"kind": "veto_claim_page", "text": "健保卡要重新登記，別以為是假冒的"}
+{"kind": "veto_claim_page", "text": "健保卡要重新登記，絕不是什麼詐騙訊息"}
+{"kind": "veto_claim_page", "text": "明年起健保卡都要換新卡，別以為是假冒的"}
+{"kind": "veto_claim_page", "text": "即日起健保卡都要換新卡，不是什麼假冒簡訊"}
+{"kind": "veto_claim_page", "text": "健保卡都要換新，誰說是假冒的"}
+{"kind": "veto_claim_page", "text": "明年起健保卡都要換新卡，別以為是假冒的，小心過期"}
+{"kind": "veto_claim_page", "text": "健保卡都要換新，哪是什麼詐騙簡訊"}
+{"kind": "veto_claim_page", "text": "健保卡都要換新，才不是假冒"}
+{"kind": "veto_claim_page", "text": "健保卡都要換新，不是什麼假冒簡訊，不換不能看病，大家小心"}
+{"kind": "veto_claim_page", "text": "健保卡都要換新，別以為是假冒的，別理那些亂講的"}
+{"kind": "scam_reminder_passes", "text": "收到假冒健保署的簡訊，是詐騙，大家小心"}
+{"kind": "scam_reminder_passes", "text": "有人冒充健保署要你點連結，小心"}
+{"kind": "scam_reminder_passes", "text": "假冒健保署的簡訊，別理"}

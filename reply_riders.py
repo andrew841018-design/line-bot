@@ -128,7 +128,7 @@ class NudgeSlot:
 class Rider:
     """One message that rides on the primary reply, with everything it holds."""
 
-    kind: str  # "event" | "natural" | "confirmation" | "pending" | "nudge"
+    kind: str  # "event" | "natural" | "confirmation" | "pending" | "nudge" | "digest"
     label: str  # an id for logs ("event:abc", "reminder:12"), never text
     event_claims: list = field(default_factory=list)
     natural_claims: list = field(default_factory=list)
@@ -139,6 +139,8 @@ class Rider:
     # what it is sent again as when LINE names it (2026-11-14).  None for every other rider.
     # Family words: never in a rider's repr (review PRE_1 N7).
     plain_text: str | None = field(default=None, repr=False)
+    # 每日重點（digest_send.DigestClaim）：只有 kind == "digest" 有。家人的字，不進 repr。
+    digest: Any = field(default=None, repr=False)
 
     def claims(self) -> list:
         return [*self.event_claims, *self.natural_claims]
@@ -186,6 +188,18 @@ def release_nudge(group_id: str, slot: NudgeSlot) -> None:
         parent_health.release_exercise_nudge(group_id, slot.nudge, slot.claim)
     except Exception as exc:
         logger.warning("exercise nudge release skipped error_type=%s", type(exc).__name__)
+
+
+def settle_digest(claim: Any, outcome: str, reason: str = "") -> None:
+    """記每日重點的送出結果（digest_send.settle；重複呼叫只算第一次）。Never raises."""
+    if claim is None or getattr(claim, "settled", True):
+        return
+    try:
+        import digest_send
+
+        digest_send.settle(claim, outcome, reason)
+    except Exception as exc:
+        logger.warning("digest settle skipped outcome=%s error_type=%s", outcome, type(exc).__name__)
 
 
 @dataclass
@@ -258,6 +272,8 @@ class Batch:
             if not fence:
                 release_nudge(self.group_id, rider.slot)
             rider.slot.settled = True
+        if rider.digest is not None:
+            settle_digest(rider.digest, "fenced" if fence else "pending")
         if given_up:
             logger.warning(
                 "reply rider given up after %d refusals kind=%s id=%s",

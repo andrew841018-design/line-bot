@@ -329,6 +329,7 @@ def _fetch_gnews(query: str, k: int, resolve_urls: bool = True) -> list[dict]:
                 "published": r.get("published") or "",
                 "source_query": query,
                 "engine": "gnews",
+                "publisher_url": r.get("publisher_url") or "",
             }
         )
     return out

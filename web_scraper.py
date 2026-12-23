@@ -253,6 +253,8 @@ def search_google_news(query: str, k: int = 10, *, resolve_urls: bool = True) ->
             pub = (item.findtext("pubDate") or "").strip()
             src_node = item.find("source")
             source = (src_node.text or "").strip() if src_node is not None else ""
+            # Google 標示的發布媒體網站（<source url="https://udn.com">）；每日重點的查證用它對白名單
+            publisher_url = (src_node.get("url") or "").strip() if src_node is not None else ""
             if not title or not link:
                 continue
             # Resolve google news redirect to real URL
@@ -264,6 +266,7 @@ def search_google_news(query: str, k: int = 10, *, resolve_urls: bool = True) ->
                     "url": link,
                     "published": pub,
                     "source": source,
+                    "publisher_url": publisher_url,
                 }
             )
             if len(out) >= k:

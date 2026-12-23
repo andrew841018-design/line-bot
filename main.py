@@ -272,6 +272,13 @@ async def _app_lifespan(_app: FastAPI):
             )
         _process_pending_on_startup()
         _init_on_startup()
+        try:
+            # 每日重點的表（不管開關）：第一次建表的時間＝開始記收回的時間（計畫第 2 輪 P10）。
+            import digest_store
+
+            digest_store.ensure_schema()
+        except Exception as exc:
+            logger.warning("daily digest schema not ready error_type=%s", type(exc).__name__)
         # 股票推薦（2026-10-10）：背景執行緒每 30 分鐘看證交所有沒有新的交易日；啟動失敗只記種類。
         try:
             import stock_picks as _stock_picks
@@ -468,6 +475,9 @@ _inbound_ids_by_token: dict[str, tuple[str, tuple[str, ...], float]] = {}
 _INBOUND_IDS_BY_TOKEN_MAX = 1024
 
 
+_inbound_token_first_seen: dict[str, float] = {}
+
+
 def _register_inbound_reply_batch(
     reply_token: str | None,
     group_id: str,
@@ -493,12 +503,20 @@ def _register_inbound_reply_batch(
         _inbound_reply_by_token[str(reply_token)] = (group_id, ids, now)
         _inbound_ids_by_token.pop(str(reply_token), None)
         _inbound_ids_by_token[str(reply_token)] = (group_id, ids, now)
+        # 每日重點只送用：token 第一次登記的時間（burst 在 flush 時會重登記，不能從那時才起算；事後審查替代席 N2）
+        _inbound_token_first_seen.setdefault(str(reply_token), now)
         for token in [
             token
             for token, (_, _, seen_at) in _inbound_ids_by_token.items()
             if now - seen_at > _INBOUND_REPLY_REGISTRY_TTL_SECONDS
         ]:
             _inbound_ids_by_token.pop(token, None)
+        for token in [
+            token
+            for token, first_seen in _inbound_token_first_seen.items()
+            if now - first_seen > _INBOUND_REPLY_REGISTRY_TTL_SECONDS
+        ]:
+            _inbound_token_first_seen.pop(token, None)
         while len(_inbound_ids_by_token) > _INBOUND_IDS_BY_TOKEN_MAX:
             _inbound_ids_by_token.pop(next(iter(_inbound_ids_by_token)))
 
@@ -627,6 +645,131 @@ def _claim_exercise_nudge_for_reply(reply_token: str | None, group_id: str | Non
     except Exception as exc:
         logger.warning("exercise nudge skipped error_type=%s", type(exc).__name__)
         return None, None
+
+
+# ── 每日重點（Andrew 2026-12-22，ops/state/line_bot_daily_digest_20261222/DECISIONS.md）──────────────
+# 21:30 的 job 把重點存進 digest_items；這裡只負責「跟在回覆後面送」（D7：從不推播）。
+# 開關沒開（LINE_BOT_DAILY_DIGEST 不是 on）時只讀環境變數：不 import、不查 DB。
+_DIGEST_ENV = "LINE_BOT_DAILY_DIGEST"
+# 存進 raw_messages 的固定句：重點本身是家人的事，不讓它流進週報、每日記憶、recall 這些讀 bot 列的路徑。
+DIGEST_ARCHIVE_TEXT = "📌 今日重點（已送出）"
+# 只送重點（咪寶不回）時：留言收到超過這麼久就不試，等下一則（reply token 官方只保證 1 分鐘內可用）。
+_DIGEST_ONLY_MAX_AGE_SECONDS = 50.0
+
+
+def _digest_on() -> bool:
+    """開關（只讀環境變數）；digest_send.mode() == "on" 是同一個判斷。"""
+    return os.environ.get(_DIGEST_ENV, "").strip().lower() in {"on", "1"}
+
+
+def _digest_message(claim):
+    """把認領到的重點組成 LINE 訊息（不 @ 任何人）。組不出來或被送出前檢查擋成空字，回 None 並結算。"""
+    try:
+        checked_text, message = _text_message_with_mentions(
+            claim.text,
+            validation_source="daily_digest_mentions",
+            limit=5000,
+            explicit_only=True,
+            allow_all_mention=False,
+            allow_member_mention=False,
+        )
+    except Exception as exc:
+        logger.warning("daily digest message not built error_type=%s", type(exc).__name__)
+        reply_riders.settle_digest(claim, "pending")
+        return None
+    if not checked_text.strip():
+        # 空訊息會讓 LINE 拒收整批（同回條的做法）：這批不送、不再領。
+        reply_riders.settle_digest(claim, "rejected", "outbound_check")
+        return None
+    return message
+
+
+def _claim_digest_for_reply(group_id: str):
+    """`_reply` 用（只在開關開著時呼叫）：認領待送的重點、組好訊息。回 (Rider, 訊息) 或 (None, None)。"""
+    try:
+        import digest_send
+
+        claim = digest_send.take(group_id)
+    except Exception as exc:
+        logger.warning("daily digest skipped error_type=%s", type(exc).__name__)
+        return None, None
+    if claim is None:
+        return None, None
+    message = _digest_message(claim)
+    if message is None:
+        return None, None
+    # label 固定：LINE 沒點名的拒收連續 3 次就圍住它（reply_riders.note_unnamed_refusal 以 label 計數）。
+    return reply_riders.Rider("digest", "digest", digest=claim), message
+
+
+def _send_digest_only(reply_token: str | None, group_id: str | None) -> None:
+    """咪寶這則不回、而且已經結案（不回的標記寫成功）時，用同一個 token 只送每日重點。Never raises.
+
+    呼叫點只有四個不回出口（`_reply` 的 dropped 分支、`_finish_explicit_without_reply`、
+    `_finish_burst_without_reply`、`_finish_research_without_reply`）：它們之後都不會再用這個 token。
+    不走 `_reply`：結案後 inbound 列已是 completed_no_reply，`_claim_inbound_send` 會擋。
+    防重送只靠 digest_items 的條件式認領（同一條只會被一個人領到）。
+    """
+    if not reply_token or not group_id or not _digest_on():
+        return
+    try:
+        if settings.bot_muted:
+            return
+        with _inbound_reply_lock:
+            registered = _inbound_ids_by_token.get(str(reply_token))
+        if registered is None or registered[0] != group_id:
+            return
+        first_seen = _inbound_token_first_seen.get(str(reply_token), float(registered[2]))
+        if time.time() - min(first_seen, float(registered[2])) > _DIGEST_ONLY_MAX_AGE_SECONDS:
+            return
+        import digest_send
+
+        claim = digest_send.take(group_id)
+    except Exception as exc:
+        logger.warning("daily digest only skipped error_type=%s", type(exc).__name__)
+        return
+    if claim is None:
+        return
+    message = _digest_message(claim)
+    if message is None:
+        return
+    try:
+        request = ReplyMessageRequest(reply_token=reply_token, messages=[message])
+        line_config = _get_line_config()
+    except Exception as exc:
+        logger.warning("daily digest only not built error_type=%s", type(exc).__name__)
+        reply_riders.settle_digest(claim, "pending")
+        return
+    try:
+        with ApiClient(line_config) as api_client:
+            resp = MessagingApi(api_client).reply_message(request)
+    except Exception as exc:
+        if _is_definite_reply_token_error(exc):
+            outcome = "pending"  # token 過期或用過：沒送出，等下一則
+        elif line_errors.is_bad_request(exc):
+            outcome = "fenced"  # 只帶這一則，被拒的就是它：不再送
+        elif line_errors.is_client_error(exc):
+            outcome = "pending"  # 其他 4xx（例如 429）：沒送出
+        else:
+            outcome = "uncertain"  # 逾時、5xx：可能送出了，不再送
+        reply_riders.settle_digest(claim, outcome)
+        logger.warning(
+            "daily digest only not delivered outcome=%s: %s",
+            outcome,
+            _line_error_detail(exc, secrets=(reply_token,)),
+        )
+        return
+    reply_riders.settle_digest(claim, "sent")
+    try:
+        for sent in getattr(resp, "sent_messages", None) or []:
+            sent_id = getattr(sent, "id", None)
+            if sent_id:
+                memory.log_raw_message(
+                    group_id, sent_id, "__bot__", DIGEST_ARCHIVE_TEXT, index_for_recall=False
+                )
+    except Exception as exc:
+        logger.error("daily digest delivered but archive failed error_type=%s", type(exc).__name__)
+    logger.info("daily digest delivered alone group=%s", group_id)
 
 
 def _mark_inbound_reply_succeeded(reply_token: str | None) -> None:
@@ -4156,6 +4299,7 @@ def _handle_event(event) -> None:
         _forget_unsent_health_records(event)
         _forget_unsent_complaint(event)
         _forget_unsent_family_extract(event)
+        _forget_unsent_digest(event)
         return
 
     # 只處理群組裡的 message
@@ -4231,6 +4375,8 @@ def _handle_event(event) -> None:
             quoted_message_id=getattr(msg, "quoted_message_id", None),
             **recall_kwargs,
         )
+        if is_redelivery:
+            _record_digest_said_at(event, group_id, msg.id)
         # 爸媽健康（2026-10-11）：每則文字都交給背景抽取；家族主群的爸媽預設會被記（10/17），暫停的不記，重送靠 UNIQUE 冪等。
         _observe_parent_health(event, group_id, msg, sender_user_id)
         # 自動學習糾正（2026-10-24）：關閉時立刻回；開著時只做便宜的過濾與快照，判斷在背景，不擋回覆。
@@ -14411,11 +14557,12 @@ def _finish_explicit_without_reply(
     """
     message = getattr(event, "message", None)
     message_id = str(getattr(message, "id", "") or "") if message is not None else ""
-    _mark_inbound_reply_completed_no_reply(
+    if _mark_inbound_reply_completed_no_reply(
         event.reply_token,
         group_id=group_id if message_id else None,
         message_ids=[message_id] if message_id else None,
-    )
+    ):
+        _send_digest_only(event.reply_token, group_id)
     _remember_silent_turn(
         group_id, user_input, clean_text,
         sender_user_id=sender_user_id, message_id=message_id,
@@ -14472,9 +14619,10 @@ def _finish_burst_without_reply(
     message_ids: list[str] | None,
 ) -> None:
     """Close a silent burst by its explicit batch identity, then remember it."""
-    _mark_inbound_reply_completed_no_reply(
+    if _mark_inbound_reply_completed_no_reply(
         reply_token, group_id=group_id, message_ids=message_ids
-    )
+    ):
+        _send_digest_only(reply_token, group_id)
     _record_silent_burst(group_id, combined_text, message_ids)
 
 
@@ -22662,11 +22810,12 @@ def _handle_web_research_question(
 def _finish_research_without_reply(event, group_id: str, text: str) -> None:
     """Close the research inbound first; remembering the turn is best effort."""
     message_id = str(getattr(getattr(event, "message", None), "id", "") or "")
-    _mark_inbound_reply_completed_no_reply(
+    if _mark_inbound_reply_completed_no_reply(
         event.reply_token,
         group_id=group_id if message_id else None,
         message_ids=[message_id] if message_id else None,
-    )
+    ):
+        _send_digest_only(event.reply_token, group_id)
     try:
         memory.append_turn(group_id, "user", _research_turn(group_id, text, event))
     except Exception as exc:
@@ -23594,6 +23743,42 @@ def _forget_unsent_complaint(event) -> None:
         complaint_learning.forget_message(group_id, str(message_id))
     except Exception as exc:
         logger.warning("complaint learning unsend cleanup failed error_type=%s", type(exc).__name__)
+
+
+def _forget_unsent_digest(event) -> None:
+    """收回訊息：記下來，每日重點不列它、已存的那條送出前拿掉。不管開關都記（計畫第 2 輪 P10：
+    開關打開那天，之前收回的也要知道）。"""
+    source = getattr(event, "source", None)
+    unsend = getattr(event, "unsend", None)
+    if not isinstance(source, GroupSource) or unsend is None:
+        return
+    group_id = source.group_id
+    if settings.allowed_group_ids and group_id not in settings.allowed_group_ids:
+        return
+    message_id = getattr(unsend, "message_id", None)
+    if not message_id:
+        return
+    try:
+        import digest_store
+
+        digest_store.record_unsent(group_id, str(message_id))
+    except Exception as exc:
+        logger.warning("daily digest unsend record failed error_type=%s", type(exc).__name__)
+
+
+def _record_digest_said_at(event, group_id: str, message_id: str) -> None:
+    """LINE 晚重送的文字訊息：記下事件上的說話時間，每日重點用它算「明天」（raw_messages 記的是寫入時間）。"""
+    try:
+        if settings.family_group_id and group_id != settings.family_group_id:
+            return  # 只記家族主群（每日重點只整理它；修完再審第 2 輪 B6）
+        said_at = int(getattr(event, "timestamp", 0) or 0) / 1000
+        if said_at <= 0:
+            return
+        import digest_store
+
+        digest_store.record_said_at(group_id, str(message_id), said_at)
+    except Exception as exc:
+        logger.warning("daily digest said_at record failed error_type=%s", type(exc).__name__)
 
 
 def _reply_command_card(
@@ -25353,7 +25538,9 @@ def _reply(
     if not text or not text.strip():
         if reply_provenance.dropped():
             # A guard dropped the reply, or Claude chose not to reply: intentionally silent.
-            _mark_inbound_reply_completed_no_reply(reply_token)
+            if _mark_inbound_reply_completed_no_reply(reply_token) and include_auxiliary:
+                # 每日重點：這則不回，重點照送（呼叫端說不帶輔助訊息的不送）。
+                _send_digest_only(reply_token, group_id)
         return False
     # Markdown → LINE 純文字，並在 LINE API 呼叫前做最後 factual-safety gate。
     user_rejected_primary = _is_user_rejected_degraded_outbound(text)
@@ -25447,6 +25634,8 @@ def _reply(
     # (_recover_rejected_reply); never keyed by id(message), the list is rebuilt by drop_indexes.
     riders: list[reply_riders.Rider | None] = [] if primary_suppressed else [None]
     nudge_slot: reply_riders.NudgeSlot | None = None
+    digest_rider: reply_riders.Rider | None = None
+    digest_send_started = False
     pending_commit_ids: list[str] = []
     pending_confirmation_claims: list[tuple[int, str]] = []
     confirmations_committed = False
@@ -25904,6 +26093,21 @@ def _reply(
                     # 2026-12-23（事後審查 BP1／BP11）：呼叫端據此知道這裡已經結案，不再用 message id 結一次
                     primary_delivery["completed"] = completed
             return False
+        # 每日重點（2026-12-22 D7）：只搭在咪寶本來就要送的主回覆上（卡片、選單、不帶輔助訊息的不搭），
+        # 排在到期提醒、回條之後、運動提醒之前；5 則滿了就等下一則。開關沒開時零 DB、零 import。
+        if (
+            group_id
+            and not primary_suppressed
+            and include_auxiliary
+            and flex_card is None
+            and len(messages_to_send) < 5
+            and _digest_on()
+        ):
+            digest_rider, digest_message = _claim_digest_for_reply(group_id)
+            if digest_rider is not None:
+                messages_to_send.append(digest_message)
+                message_reminder_refs.append(None)
+                riders.append(digest_rider)
         # 爸媽運動提醒（PLAN A phase 2）：只搭在咪寶本來就要送的主回覆上（沒有主訊息、卡片、不帶輔助訊息的
         # 回覆都不放），排在最後、不擠掉到期提醒（要有空位）。開關關著時連候選都不看：零 DB、零 import。
         # 訊息先組好驗過，再搶今天的去重列（claim 裡會重算一次資格）；搶到才放進這次的回覆。
@@ -25963,6 +26167,7 @@ def _reply(
             reminder_delivery_started = bool(
                 event_delivery_claims or natural_delivery_claims
             )
+            digest_send_started = True
             with ApiClient(line_config) as api_client:
                 resp = MessagingApi(api_client).reply_message(reply_request)
                 _mark_inbound_reply_succeeded(reply_token)
@@ -26042,6 +26247,14 @@ def _reply(
                 if definite_reply_failure or line_errors.is_client_error(e):
                     reply_riders.release_nudge(group_id or "", nudge_slot)
                 nudge_slot.settled = True
+            if digest_rider is not None:
+                # 確定沒送出 -> 放回待送（下一則再送）；含糊 -> uncertain，不再送（寧可少一次也不重複）。
+                # 400 點名它的情況已在上面的 recovery 圍住（settle 只算第一次）。
+                # 備援 push 只帶主訊息，不帶重點（D7：重點從不推播）。
+                if definite_reply_failure or line_errors.is_client_error(e):
+                    reply_riders.settle_digest(digest_rider.digest, "pending")
+                else:
+                    reply_riders.settle_digest(digest_rider.digest, "uncertain")
             logger.warning(
                 "reply failed: %s", _line_error_detail(e, secrets=(reply_token,))
             )
@@ -26212,6 +26425,9 @@ def _reply(
             # Settled first, so nothing below can hand it back.
             nudge_slot.settled = True
             logger.info("exercise nudge delivered group=%s", group_id)
+        if digest_rider is not None and digest_rider in riders:
+            # LINE accepted the batch with the digest in it.  Settled first, like the nudge.
+            reply_riders.settle_digest(digest_rider.digest, "sent")
         # What rode on a reply LINE accepted is not suspect any more (review R2 GP1 #3).
         reply_riders.clear_unnamed_refusals(group_id or "", riders)
 
@@ -26268,6 +26484,10 @@ def _reply(
                             sent_text = str(
                                 getattr(rider.slot.nudge, "archive_text", "") or "爸媽健康：運動提醒"
                             )
+                            primary_kwargs = {"index_for_recall": False}
+                        if rider is not None and rider.digest is not None:
+                            # 每日重點：存固定句、不進 recall（內容是家人的事，不流進讀 bot 列的路徑）。
+                            sent_text = DIGEST_ARCHIVE_TEXT
                             primary_kwargs = {"index_for_recall": False}
                         memory.log_raw_message(group_id, sm_id, "__bot__", sent_text, **primary_kwargs)
                         reference = (
@@ -26337,6 +26557,11 @@ def _reply(
             # nudge's dedupe row goes back, so the parent is not skipped for 72 hours for nothing.
             reply_riders.release_nudge(group_id or "", nudge_slot)
             nudge_slot.settled = True
+        if digest_rider is not None:
+            # 還沒結算：送出前就出事 -> 放回待送；已經呼叫 LINE 才出事 -> uncertain（不重送）。
+            reply_riders.settle_digest(
+                digest_rider.digest, "uncertain" if digest_send_started else "pending"
+            )
         if pending_slot is not None:
             pending_slot.release()
     return True

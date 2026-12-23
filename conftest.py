@@ -85,6 +85,8 @@ os.environ["LINE_BOT_COMPLAINT_LEARNING"] = "0"
 os.environ["LINE_BOT_PARENT_HEALTH_GROUP_PUSH"] = ""
 # 2026-11-12 「提到人就真 @」的開關：測試照預設（開）。理由同上，設成空字串而不是刪掉；正式 .env 寫了 =0 也不影響測試。
 os.environ["LINE_BOT_PUSH_MENTIONS"] = ""
+# 2026-12-22 每日重點：預設關，要測的測試自己打開（設成空字串，理由同上：正式 .env 寫了 on 也不影響測試）。
+os.environ["LINE_BOT_DAILY_DIGEST"] = ""
 # 2026-10-17 TikTok 讀取：預設關閉（0 = 不送 Gemini、不下載），要測的測試用假物件自己打開
 # TODO(2026-10-17 D4): 這只關掉讀影片／圖片；沒有替換 yt-dlp 的既有測試仍可能真的連網抓 metadata。
 os.environ["LINE_BOT_TIKTOK_MEDIA_DAILY_CAP"] = "0"
@@ -447,6 +449,7 @@ _SQLITE_MODULE_NAMES = (
     "anniversary",
     "knowledge_graph",
     "message_classifier",
+    "digest_store",
 )
 # 2026-10-11 爸媽健康：這個模組本身不存在時（還沒部署）跳過，不讓整套測試在 setup 就失敗；
 # 它 import 別的東西失敗時照樣報錯，不會默默寫到錯的 DB。

@@ -80,6 +80,8 @@ MODEL_TEXT_SOURCES = frozenset(
         "feedback_push",
         "process_feedback",
         "weekly_review",
+        # 每日重點（2026-12-22）：條目是模型改寫的家人訊息，三條模型宣稱規則照跑（不給家人豁免）
+        "daily_digest_mentions",
         # 運動提醒：被擋就整則丟掉（main._exercise_nudge_message），照一般回覆的規則檢查
         "exercise_nudge",
     }

@@ -65,6 +65,14 @@ JOB_REGISTRY["line-bot-weekly-summary"] = JobSpec(
     description="Sunday 20:00 weekly summary",
 )
 
+JOB_REGISTRY["line-bot-daily-digest"] = JobSpec(
+    command=[_LB_PYTHON, _lb_script("jobs/daily_digest.py")],
+    cwd=str(_HERE),
+    env=_base_env(),
+    timeout=180,  # 程式自己的整體期限 140 秒（jobs/daily_digest.py OVERALL_DEADLINE_S）
+    description="Daily 21:30 family digest (stored; rides on the next reply)",
+)
+
 JOB_REGISTRY["line-bot-feedback-process"] = JobSpec(
     command=["/bin/bash", _user_script("run_feedback_process.sh")],
     cwd=None,
