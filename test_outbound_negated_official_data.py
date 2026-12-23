@@ -63,6 +63,14 @@ SHOULD_BLOCK = (
     "目前大約 3 萬人申請，不過，我沒有查到最新官方統計",
     "我沒有查到最新官方統計。\n但\n目前大約有 3 萬人申請",
     "我沒有查到最新官方統計，但目前，大約有 3 萬人申請",
+    # 修完再審第 2 輪 R2-1（2026-12-23）：轉折詞和否定的子句中間夾別的子句（80c41aa 擋、2cb88f3 放行）
+    "目前大約 3 萬人申請，但很抱歉，我沒有查到最新官方統計",
+    "目前大約 3 萬人申請。\n不過很可惜，我沒有查到最新官方統計",
+    "目前大約 3 萬人申請，但老實說，我沒有查到最新官方統計",
+    "目前大約 3 萬人申請，但是呢，我沒有查到最新官方統計",
+    "去年大約 3 萬人申請，可是今年的部分，我沒有查到最新官方統計",
+    "我沒有查到最新官方統計，真的很抱歉，不過目前大約有 3 萬人申請",
+    "我沒有查到最新官方統計，抱歉。\n但目前大約有 3 萬人申請",
 )
 
 
@@ -84,3 +92,85 @@ def test_a_real_claim_is_still_blocked(text):
 def test_a_source_hint_still_lets_a_real_claim_through():
     text = "官方統計有 3 萬人（資料日期：2026-11-30）"
     assert output_validator.validate_outbound_text(text).ok
+
+
+# ── 修完再審第 2 輪 R2-1（2026-12-23，Andrew 選「同一段內就擋」）：組合差異測試 ─────────────────────────
+# 否定的子句所在的段落（空一行分段）裡，只要有轉折詞開頭的子句、而轉折那一側有數字，就不算單純說沒有。
+# 擋的一邊：數字子句 × 轉折詞 × 0–2 個填充子句 × 子句邊界 × 轉折詞的位置（接在哪一句前面、或自成一句）
+# × 數字在否定前或後，全部在同一段裡。放的一邊：沒有轉折詞的數字子句、轉折與數字在別的段落。
+# 2cb88f3（只看相鄰子句）在擋的一邊有許多組合會放行；80c41aa（不放寬）兩邊都擋。
+
+import itertools
+
+_NEGATION = "我沒有查到最新官方統計"
+_CONTRASTS = ("但是", "但", "不過", "可是", "然而", "只是")
+_FILLERS = ("很抱歉", "老實說", "真的很可惜", "說真的")
+_BOUNDARIES = ("，", "。", "\n", "。\n", "；")
+
+
+def _filler_runs():
+    yield ()
+    for count in (1, 2):
+        yield from itertools.permutations(_FILLERS, count)
+
+
+def _contrast_placements(segments, contrast):
+    """轉折詞接在某一句前面，或自成一句插在兩句之間。"""
+    for index in range(len(segments)):
+        placed = list(segments)
+        placed[index] = contrast + placed[index]
+        yield placed
+    for index in range(len(segments)):
+        placed = list(segments)
+        placed.insert(index, contrast)
+        yield placed
+
+
+def _same_paragraph_claims():
+    for contrast, fillers, boundary in itertools.product(_CONTRASTS, _filler_runs(), _BOUNDARIES):
+        # 數字在前：數字子句，之後（轉折）填充…否定
+        for placed in _contrast_placements(list(fillers) + [_NEGATION], contrast):
+            yield "目前大約 3 萬人申請" + boundary + boundary.join(placed)
+        # 數字在後：否定，之後填充…（轉折）數字子句
+        for placed in _contrast_placements(list(fillers) + ["目前大約有 3 萬人申請"], contrast):
+            yield _NEGATION + boundary + boundary.join(placed)
+
+
+def test_contrast_with_a_number_anywhere_in_the_same_paragraph_is_blocked():
+    texts = list(_same_paragraph_claims())
+    assert len(texts) > 1000
+    passed = [text for text in texts if output_validator.validate_outbound_text(text).ok]
+    assert passed == []
+
+
+_PLAIN_NUMBER_CLAUSES = ("網友估計 3 萬人", "約 3 成", "只說大約 5 萬人到場")
+
+
+def test_a_number_without_a_contrast_still_passes():
+    for clause, boundary in itertools.product(_PLAIN_NUMBER_CLAUSES, _BOUNDARIES):
+        text = _NEGATION + boundary + clause
+        assert output_validator.validate_outbound_text(text).ok, text
+
+
+@pytest.mark.parametrize(
+    "text",
+    (
+        "這個政策 2025 年上路，不過細節還在討論。\n\n申請人數的部分，我沒有查到最新官方統計，網友估計 3 萬人",
+        "我沒找到相關官方統計，網友估計 3 萬人。\n\n不過你可以先準備身分證和 2 吋照片",
+        "我沒有查到最新官方統計，網友估計 3 萬人。\n \n但你可以打 1999 問問",
+    ),
+)
+def test_a_contrast_in_another_paragraph_does_not_count(text):
+    assert output_validator.validate_outbound_text(text).ok
+
+
+@pytest.mark.parametrize(
+    "text",
+    (
+        # 已知代價（Andrew 2026-12-23 選段落版時已告知）：同一段裡無關的轉折＋數字也擋，家人看到的是沒回。
+        "我沒找到相關官方統計，網友估計 3 萬人。\n不過你可以先準備身分證和 2 吋照片",
+        "我沒有查到最新官方統計，但你可以打 1999 問問",
+    ),
+)
+def test_known_cost_an_unrelated_contrast_in_the_same_paragraph_is_blocked(text):
+    assert not output_validator.validate_outbound_text(text).ok
