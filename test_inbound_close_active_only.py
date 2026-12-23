@@ -266,3 +266,24 @@ def test_a_blocked_text_file_reply_closes_by_message_id(line, monkeypatch):
 
     line.reply_message.assert_not_called()
     assert _status("MTXT3") == "completed_no_reply"
+
+
+# ── 修完再審第 1 輪 N4（2026-12-23，舊碼同類）：市場圖沒有圖檔、固定句送出結果不明 ───────────────────
+
+
+def test_market_chart_fixed_text_timeout_keeps_the_fence(line, monkeypatch):
+    """市場圖沒有圖檔時送固定句；`_reply` 領了圍欄後 LINE 逾時（結果不明）→ 圍欄（reply_sending）要留著，
+    不能被結案蓋成 completed_no_reply（同 BP1：蓋掉後晚到的重跑就沒有東西擋）。"""
+    import requests
+
+    assert memory.begin_inbound_event(GROUP, "MCHART1") == "new"
+    main._register_inbound_reply_token(TOKEN, GROUP, "MCHART1")
+    line.reply_message.side_effect = requests.exceptions.ReadTimeout("read timed out")
+    monkeypatch.setattr(main, "_market_chart_urls", lambda _files: [])
+
+    main._reply_market_chart(
+        _event("MCHART1"), GROUP, [], "合成市場圖", fallback_text=main._MARKET_CHART_FAILURE_TEXT
+    )
+
+    assert line.reply_message.call_count == 1
+    assert _status("MCHART1") == "reply_sending"

@@ -203,8 +203,10 @@ def _free_tier_requests_per_minute_429(quota_id="GenerateRequestsPerMinutePerPro
 
 
 def test_a_free_tier_requests_per_minute_429_goes_to_claude_not_the_daily_gate(harness):
-    """事後審查 BP9（2026-12-23）：這種 429 被 `_is_quota_error` 當成日額度（因為含 free_tier_requests），以前
-    PDF 走不到 Claude，還把整天的閘門打開。原生 PDF 那段先看「沒有 PerDay 而且是 429」→ 走 Claude。"""
+    """事後審查 BP9（2026-12-23）：原生 PDF 那段的判斷順序——錯誤真的丟到這裡時，先看「沒有 PerDay 而且是 429」
+    → 走 Claude，不打開整天的閘門。這是單元層級（`_llm_chat` 整個換掉）；修完再審第 1 輪 N1：正式呼叫鏈上這種
+    免費層 429 會先被 `gemini_client.chat`／`_gemini_llm_chat` 接走、丟不到這裡，見
+    test_pdf_free_tier_minute_429_chain.py。"""
     main = harness.main
     error = _free_tier_requests_per_minute_429()
     assert main._is_quota_error(error) is True  # 前提：這就是會被誤判成日額度的那一種

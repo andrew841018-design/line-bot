@@ -398,20 +398,33 @@ _COORDINATED_HITS_ONLY_RE = re.compile(
 _CONTRAST_OPENER_RE = re.compile(r"^\s*(?:但是|但|不過|可是|然而|只是)")
 
 
-def _clause_after(text: str, clause_end: int) -> str:
-    """The clause right after the boundary at text[clause_end] ("" at the end of the text)."""
-    if clause_end >= len(text):
-        return ""
-    next_start, next_end = _clause_bounds(text, clause_end + 1, clause_end + 1)
-    return text[next_start:next_end]
+# 只有轉折詞、沒有別的字的子句（「…，不過，目前大約有 3 萬人」的「不過」）。
+_BARE_CONTRAST_RE = re.compile(r"^\s*(?:但是|但|不過|可是|然而|只是)\s*$")
 
 
-def _clause_before(text: str, clause_start: int) -> str:
-    """The clause right before the boundary at text[clause_start - 1] ("" at the start of the text)."""
-    if clause_start <= 0:
-        return ""
-    previous_start, previous_end = _clause_bounds(text, clause_start - 1, clause_start - 1)
-    return text[previous_start:previous_end]
+def _clause_after(text: str, clause_end: int) -> tuple[int, int] | None:
+    """The first non-empty clause after the boundary at text[clause_end] (None at the end of the text).
+
+    修完再審第 1 輪 N2（2026-12-23）：「。」後面緊接換行時，兩個邊界字中間是空子句；跳過空子句才看得到下一句。
+    """
+    position = clause_end
+    while position < len(text):
+        next_start, next_end = _clause_bounds(text, position + 1, position + 1)
+        if text[next_start:next_end].strip():
+            return next_start, next_end
+        position = next_end
+    return None
+
+
+def _clause_before(text: str, clause_start: int) -> tuple[int, int] | None:
+    """The first non-empty clause before the boundary at text[clause_start - 1] (None at the start of the text)."""
+    position = clause_start
+    while position > 0:
+        previous_start, previous_end = _clause_bounds(text, position - 1, position - 1)
+        if text[previous_start:previous_end].strip():
+            return previous_start, previous_end
+        position = previous_start
+    return None
 
 
 def _only_says_there_is_none(folded: str, hit: re.Match, clause_start: int, clause_end: int) -> bool:
@@ -422,13 +435,20 @@ def _only_says_there_is_none(folded: str, hit: re.Match, clause_start: int, clau
         return False  # 「沒有查到官方統計？」是反問，不是說沒有
     if _NUMERIC_FACT_RE.search(folded[clause_start:hit.start()]):
         return False  # 同一子句、命中詞前面已經有數字主張
+    # 轉折詞連著否定的子句（自己開頭、或前後緊鄰的非空子句開頭）：轉折那一側整段文字裡有數字，就是在說現況。
+    # 修完再審第 1 輪 N2（2026-12-23）：原本只看緊鄰的一個子句，「。\n」中間的空子句、自成一個子句的「不過」
+    # 都會讓數字落在看的範圍外而放行；改成看轉折那一側剩下的整段（寧可多擋，和 80c41aa 一致）。
     clause = folded[clause_start:clause_end]
-    previous_clause = _clause_before(folded, clause_start)
-    if _CONTRAST_OPENER_RE.match(clause) and _NUMERIC_FACT_RE.search(previous_clause):
+    previous = _clause_before(folded, clause_start)
+    contrast_before = _CONTRAST_OPENER_RE.match(clause) is not None
+    if previous is not None and _BARE_CONTRAST_RE.match(folded[previous[0]:previous[1]]):
+        contrast_before = True  # 「目前大約 3 萬人申請，不過，我沒有查到最新官方統計」
+    if contrast_before and _NUMERIC_FACT_RE.search(folded[:clause_start]):
         return False  # 「目前大約 3 萬人申請，但我沒有查到最新官方統計」
-    next_clause = _clause_after(folded, clause_end)
-    if _CONTRAST_OPENER_RE.match(next_clause) and _NUMERIC_FACT_RE.search(next_clause):
-        return False  # 「我沒有查到最新官方統計，但目前大約有 3 萬人申請」
+    following = _clause_after(folded, clause_end)
+    if following is not None and _CONTRAST_OPENER_RE.match(folded[following[0]:following[1]]):
+        if _NUMERIC_FACT_RE.search(folded[following[0]:]):
+            return False  # 「我沒有查到最新官方統計，但目前大約有 3 萬人申請」
     return True
 
 

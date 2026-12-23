@@ -179,7 +179,7 @@ def _source_values() -> dict[str, list[str]]:
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or _call_name(node) not in _CHECK_CALLS:
+            if not isinstance(node, ast.Call) or _call_name(node) not in _bot_scanned_calls():
                 continue
             for keyword in node.keywords:
                 if keyword.arg not in _SOURCE_KEYWORDS:
@@ -210,6 +210,89 @@ _PASS_THROUGH_PARAMETERS = {"source", "validation_source"}
 _SCANNED_CALLS = _CHECK_CALLS | {"validate_outbound_text", "is_family_text_source"}
 
 
+# ── 修完再審第 1 輪 N5（2026-12-23）：包裝送出檢查的函式也要掃 ─────────────────────────────────────────
+# `push_text`（**kwargs 往下傳）、event_reminder 的 `_post_result`／`_push_result`／`_push_mention_result`
+# （validation_source 往下傳）收到的來源就是送出檢查收到的來源。只掃固定名單時，`_push_result(t,
+# validation_source=FEATURE)` 這種常數寫法掃不到。改成：把自己的來源參數（或 **kwargs）原樣交給已掃函式的
+# 函式也算已掃，反覆推到不再增加；以後新加的包裝函式自動納入。
+
+
+def _forwarders(trees, base=frozenset(_SCANNED_CALLS)) -> set[str]:
+    scanned = set(base)
+    functions = [
+        node
+        for tree in trees
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+    changed = True
+    while changed:
+        changed = False
+        for function in functions:
+            if function.name in scanned:
+                continue
+            own_sources = _parameters(function) & _PASS_THROUGH_PARAMETERS
+            own_kwargs = function.args.kwarg.arg if function.args.kwarg is not None else None
+            for call in ast.walk(function):
+                if not (isinstance(call, ast.Call) and _call_name(call) in scanned):
+                    continue
+                for keyword in call.keywords:
+                    value = keyword.value
+                    if not isinstance(value, ast.Name):
+                        continue
+                    if keyword.arg in _SOURCE_KEYWORDS and value.id in own_sources:
+                        break
+                    if keyword.arg is None and value.id == own_kwargs:
+                        break
+                else:
+                    continue
+                scanned.add(function.name)
+                changed = True
+                break
+    return scanned
+
+
+def _bot_trees() -> list:
+    trees = []
+    for path in sorted(ROOT.glob("*.py")) + sorted((ROOT / "jobs").glob("*.py")):
+        if path.name.startswith("test_") or path.name == "conftest.py":
+            continue
+        trees.append(ast.parse(path.read_text(encoding="utf-8"), filename=str(path)))
+    return trees
+
+
+_BOT_SCANNED: set[str] | None = None
+
+
+def _bot_scanned_calls() -> set[str]:
+    global _BOT_SCANNED
+    if _BOT_SCANNED is None:
+        _BOT_SCANNED = _forwarders(_bot_trees())
+    return _BOT_SCANNED
+
+
+def test_the_wrappers_around_the_outbound_checks_are_scanned():
+    scanned = _bot_scanned_calls()
+    for name in ("push_text", "_post_result", "_push_result", "_push_mention_result"):
+        assert name in scanned, name
+
+
+def test_the_scanned_functions_take_their_source_by_keyword_only():
+    """掃描只看關鍵字參數；來源參數只能用關鍵字傳，位置參數就沒有繞過的空間（`is_family_text_source`
+    另外掃它的位置參數）。"""
+    positional: list[str] = []
+    for tree in _bot_trees():
+        for function in ast.walk(tree):
+            if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if function.name not in _bot_scanned_calls() or function.name == "is_family_text_source":
+                continue
+            arguments = function.args
+            if {argument.arg for argument in arguments.posonlyargs + arguments.args} & _SOURCE_KEYWORDS:
+                positional.append(function.name)
+    assert positional == []
+
+
 def _parameters(function) -> set[str]:
     if function is None:
         return set()
@@ -238,13 +321,16 @@ def _unreviewable(value: ast.AST, function) -> list[str]:
     return [ast.unparse(value)]
 
 
-def _unreviewable_sources(tree: ast.AST, file_name: str) -> list[str]:
-    """``tree`` 裡每個送出檢查呼叫，來源寫法看不出實際值的，回「檔名:行號 寫法」。"""
+def _unreviewable_sources(tree: ast.AST, file_name: str, scanned: set[str] | None = None) -> list[str]:
+    """``tree`` 裡每個送出檢查呼叫（含包裝它們的函式，見 `_forwarders`），來源寫法看不出實際值的，
+    回「檔名:行號 寫法」。``scanned`` 沒給時只從 ``tree`` 自己推。"""
+    if scanned is None:
+        scanned = _forwarders([tree])
     found: list[str] = []
 
     def visit(node: ast.AST, function) -> None:
         for child in ast.iter_child_nodes(node):
-            if isinstance(child, ast.Call) and _call_name(child) in _SCANNED_CALLS:
+            if isinstance(child, ast.Call) and _call_name(child) in scanned:
                 for keyword in child.keywords:
                     if keyword.arg in _SOURCE_KEYWORDS:
                         problems = _unreviewable(keyword.value, function)
@@ -278,7 +364,7 @@ def test_every_source_is_a_literal_or_a_passed_on_parameter():
         if path.name.startswith("test_") or path.name == "conftest.py":
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        problems.extend(_unreviewable_sources(tree, path.name))
+        problems.extend(_unreviewable_sources(tree, path.name, _bot_scanned_calls()))
     assert problems == [], "a source the whitelist scan cannot read"
 
 
@@ -295,8 +381,21 @@ def test_every_source_is_a_literal_or_a_passed_on_parameter():
         "validate_push_text('x', source=NAME)\n",
         "def f(t):\n    is_family_text_source(SOURCE)\n",
         "def f(t, source):\n    validate_push_text(t, source='todo' if t else other)\n",
+        # N5：經包裝函式送出（包裝函式和呼叫端在同一個合成檔裡）
+        "def _post_result(m, *, validation_source='push_messages'):\n"
+        "    push_messages('C', m, validation_source=validation_source)\n"
+        "FEATURE = 'event_reminder'\n"
+        "def f(t):\n    _post_result([], validation_source=FEATURE)\n",
+        "def push_text(to, text, **kwargs):\n    return push_messages(to, [], **kwargs)\n"
+        "def f(t):\n    push_text('C', t, validation_source=config.SOURCE)\n",
+        "def _post_result(m, *, validation_source='x'):\n    push_messages('C', m, validation_source=validation_source)\n"
+        "def _push_result(t, *, validation_source='x'):\n    return _post_result([t], validation_source=validation_source)\n"
+        "def f(t):\n    _push_result(t, validation_source=pick(t))\n",
     ],
-    ids=["constant", "attribute", "call", "other-parameter", "f-string", "kwargs-dict", "closure", "module", "is-family", "if-arm"],
+    ids=[
+        "constant", "attribute", "call", "other-parameter", "f-string", "kwargs-dict", "closure", "module",
+        "is-family", "if-arm", "wrapper-constant", "kwargs-wrapper-attribute", "two-level-wrapper-call",
+    ],
 )
 def test_a_source_the_scan_cannot_read_fails_the_test(code):
     assert _unreviewable_sources(ast.parse(code), "synthetic.py") != []

@@ -39,7 +39,10 @@ class LinePushSuppressed(LinePushError):
     """Every message was blocked by the outbound check, so nothing was sent (2026-12-22).
 
     A LinePushError subclass, so existing ``except LinePushError`` handlers still catch it; callers
-    that keep a draft for retry can tell "blocked, retrying will not help" from a failed delivery."""
+    that keep a draft for retry can tell "blocked, retrying will not help" from a failed delivery.
+
+    TODO(review_metrics/deferred.md, 2026-12-22 line_bot_reply_fixes_20261220 post-review BP15, due 2027-03-31):
+    raised with status_code=400, so event_reminder treats it as a LINE rejection and retries every round."""
 
 
 def line_access_token(fallback_token: str | None = None) -> str:

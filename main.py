@@ -4402,7 +4402,7 @@ def _handle_audio_message(event: MessageEvent, group_id: str) -> None:
     memory.append_turn(group_id, "user", _labelled_turn(group_id, "[語音留言]", event=event))
     _append_bot_turn(group_id, reply_text)
     _maybe_extract_facts(group_id)
-    _reply(event.reply_token, reply_text, group_id=group_id)
+    _reply_or_close_if_blocked(event, group_id, reply_text, reason="audio reply suppressed")
 
 
 def _handle_image_message(event, group_id, *, deadline_monotonic: float | None = None):
@@ -15613,7 +15613,7 @@ def _media_pipeline_fallback(
         _append_bot_turn(group_id, reply)
     except Exception as e:
         logger.warning("media_pipeline fallback: memory append failed: %s", e)
-    _reply(event.reply_token, reply, group_id=group_id)
+    _reply_or_close_if_blocked(event, group_id, reply, reason="media pipeline fallback reply suppressed")
     return True
 
 
@@ -15698,7 +15698,7 @@ def _handle_quoted_media_description_fallback(
         return False
     memory.append_turn(group_id, "user", _labelled_turn(group_id, prompt_text, event=event))
     _append_bot_turn(group_id, reply)
-    _reply(event.reply_token, reply, group_id=group_id)
+    _reply_or_close_if_blocked(event, group_id, reply, reason="quoted media description reply suppressed")
     return True
 
 
@@ -15754,7 +15754,7 @@ def _audio_asr_fallback(
         return
     memory.append_turn(group_id, "user", _labelled_turn(group_id, f"[語音轉文字] {text}", event=event))
     _append_bot_turn(group_id, reply)
-    _reply(event.reply_token, reply, group_id=group_id)
+    _reply_or_close_if_blocked(event, group_id, reply, reason="audio asr fallback reply suppressed")
 
 
 def _handle_media_via_quote(
@@ -16037,7 +16037,10 @@ def _reply_or_close_if_blocked(event, group_id: str, text: str, *, reason: str) 
 
     `_reply` 擋下主訊息後只靠登記表結案；reply token 已不在登記表（處理超過 10 分鐘、期間有新訊息登記）時
     結不了，事件就停在 processing。`_reply` 已經結案（``completed``）就不再結一次；有搭車訊息送出去時
-    （結果不明、圍欄留著）由 `_complete_inbound_without_reply` 只結還在處理中的列，不動圍欄。"""
+    （結果不明、圍欄留著）由 `_complete_inbound_without_reply` 只結還在處理中的列，不動圍欄。
+
+    修完再審第 1 輪 N3（同日）：語音、媒體備援、引用媒體描述、語音轉文字、檔案裡的圖片這 5 處也改用它；
+    test_model_reply_closes_when_blocked.py 掃 main.py 確認沒有漏。"""
     delivery: dict = {}
     sent = _reply(event.reply_token, text, group_id=group_id, primary_delivery=delivery)
     if not sent and delivery.get("suppressed") and not delivery.get("completed"):
@@ -16235,7 +16238,7 @@ def _handle_file_message(event: MessageEvent, group_id: str) -> None:
                 )
                 _append_bot_turn(group_id, reply_text)
                 _maybe_extract_facts(group_id)
-                _reply(event.reply_token, reply_text, group_id=group_id)
+                _reply_or_close_if_blocked(event, group_id, reply_text, reason="file image reply suppressed")
             else:  # nothing to say or the analysis failed: silent either way, like a pasted picture
                 _reply_media_failure(
                     event, group_id, "圖片", "analysis returned empty", delivery_slot_owned=True
@@ -16343,9 +16346,12 @@ def _handle_file_message(event: MessageEvent, group_id: str) -> None:
             if mime_type == "application/pdf" and "PerDay" not in str(e) and _is_gemini_rate_limited(e):
                 # 2026-12-22（Andrew 選「文字 PDF 走 Claude」）：分鐘級 429 時文字 PDF 改送 Claude 一次、不再打
                 # 剛回 429 的 Gemini；掃描 PDF 或 Claude 沒回就不回、結案（不做圖片分析、不查網路）。
-                # 2026-12-23（事後審查 BP9）：放在 `_is_quota_error` 之前。免費層「每分鐘請求數」的 429 訊息含
-                # free_tier_requests，`_is_quota_error` 會把它當日額度（同 gemini_client GP2 A9 的 TODO），
-                # PDF 就走不到 Claude、還打開整天的閘門。只看 PerDay 判日額度，只改這一段，其他路徑照舊。
+                # 2026-12-23（事後審查 BP9）：放在 `_is_quota_error` 之前，只看 PerDay 判日額度。
+                # 修完再審第 1 輪 N1（同日）：免費層「每分鐘請求數」的 429（訊息含 free_tier_requests）走不到
+                # 這裡——`gemini_client.chat` 先換 lite 再讀一次，`_gemini_llm_chat` 再把它當日額度、打開整天的
+                # 閘門、走備援鏈，例外不會丟上來（test_pdf_free_tier_minute_429_chain.py 釘住現況）。這段只接
+                # 其他限流錯誤（訊息沒有 free_tier_requests／PerDay）。要讓免費層每分鐘 429 也改送 Claude，
+                # 得改共用的 `_gemini_llm_chat`（GP2 A9 待辦），不在計畫 B 範圍。
                 logger.warning("gemini chat (file-native) rate limited; trying Claude for the PDF text")
                 _reply_pdf_via_claude(event, group_id, msg, data, file_name, mime_type, context, facts, pnotes)
                 return
@@ -23237,7 +23243,9 @@ def _reply_market_chart(event, group_id: str, files: list, image_alt: str, *, fa
         if sent and identity:
             _mark_market_chart_replied(identity)
         elif not sent and not identity:
-            _mark_inbound_reply_completed_no_reply(token)
+            # 2026-12-23（修完再審第 1 輪 N4，同 BP1）：`_reply` 送出結果不明時圍欄（reply_sending）要留著，
+            # 只結還在處理中的列。
+            _mark_inbound_reply_completed_no_reply(token, active_only=True)
 
     if settings.bot_muted:
         logger.info("[MUTED] would_reply market chart group=%s files=%d", group_id, len(files))
