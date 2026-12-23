@@ -722,9 +722,11 @@ def report_lines(ctx, conn, calendars: Mapping[str, Sequence[str]], *, clock: Ca
     # 抽成一個函式共用
     if with_returns and rdb.member_returns_key(conn) != rdb.MEMBER_RETURNS_KEY:
         raise rdb.SchemaError("member_returns columns")
+    # 美股拿掉（2026-12-20）時不算美股：不會再有新推薦，數字只會凍住（pool.us_reported 的說明）
+    families = FAMILIES if pool.us_reported() else tuple(family for family in FAMILIES if family != pool.FAMILY_US)
     try:
         results = [evaluate_family(conn, family, calendars.get(pool.FAMILY_BY_KEY[family].market, ()),
-                                   with_returns=with_returns, check=check) for family in FAMILIES]
+                                   with_returns=with_returns, check=check) for family in families]
     except _OutOfTime:
         return [f"{TITLE}這週算不完（超過 {budget:g} 秒），其他內容照常"], {"computed": 0, "out_of_time": 1}
     numbers = numbers_of(results)

@@ -16,6 +16,12 @@ Without this, global state leaks between tests:
     騷擾使用者。fix = autouse fixture 全 test 攔住對外副作用)
 """
 
+# 美股拿掉（2026-12-20）：舊測試照「開著」跑；測關閉行為的測試自己 monkeypatch 成 False。
+# 放在最上面、任何專案模組 import 之前（market_http 會 import 這個葉模組）。
+import market_us_switch
+
+market_us_switch.US_ENABLED = True
+
 import os
 import importlib
 import pathlib

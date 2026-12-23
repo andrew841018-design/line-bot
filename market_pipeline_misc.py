@@ -42,6 +42,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 
 import market_tasks
+import market_us_switch
 
 UTC = timezone.utc
 
@@ -312,9 +313,38 @@ def _usdtwd_behind(ctx: Any, d: date) -> bool:
     return candidate[1] > current_day
 
 
+def _macro_plan_us_removed(ctx: Any) -> Optional[dict]:
+    """美股拿掉時（2026-12-20）宏觀只剩台幣：不打 Yahoo、不走 Nasdaq ETF 代理，只用期交所匯率（tw.fx，只讀 obs）。
+    D 用台股最新收盤場次（美股休市、台股開盤時台幣照樣前進）。只比日期、不看卡上那格的來源：舊的是 Yahoo 時
+    （12/20 之前寫的）也要換成期交所，不然台幣永遠停住。"""
+    import market_calendar  # noqa: PLC0415
+
+    try:
+        d = market_calendar.latest_tw_session(ctx.tw_cal, ctx.now)
+    except Exception:  # noqa: BLE001 - 日曆壞掉：這輪不算台幣
+        return None
+    if d is None:
+        return None
+    pairs = _tw_fx_pairs(ctx)
+    candidate = macro_payload(pairs, d, ctx.tw_cal, SOURCE_FX, "USD/NTD") if pairs else None
+    if candidate is None:
+        return None
+    current = (ctx.store.get_obs(_macro_obs("USDTWD")) or {}).get("payload")
+    if isinstance(current, dict):
+        try:
+            current_day = date.fromisoformat(current.get("date"))
+        except (TypeError, ValueError):
+            current_day = None
+        if current_day is not None and candidate[1] <= current_day:
+            return None
+    return {"d": d, "yahoo": False, "keys": ["USDTWD"]}
+
+
 def macro_plan(ctx: Any) -> Optional[dict]:
     """這輪宏觀要做什麼：新的 D → 先打 Yahoo；同一個 D 還有代理在等 → 只抓那幾個（ETF 代理等 Nasdaq 公布 D、
-    沒有 D 那根的每小時再抓）；tw.fx 比卡上的台幣新 → 重算台幣。"""
+    沒有 D 那根的每小時再抓）；tw.fx 比卡上的台幣新 → 重算台幣。美股拿掉時只看台幣（_macro_plan_us_removed）。"""
+    if not market_us_switch.us_enabled():
+        return _macro_plan_us_removed(ctx)
     d = us_session_d(ctx)
     if d is None:
         return None
@@ -363,6 +393,10 @@ def _macro_run(ctx: Any) -> Optional[str]:
     d = plan["d"]
     state = _state(ctx.store, TASK_MACRO)
     keys: list[str] = list(plan["keys"])
+    if not market_us_switch.us_enabled():
+        # 美股拿掉（2026-12-20）：12/20 之前留在 pending 的 Yahoo／ETF 代理不再補抓，只留台幣
+        old_pending = state.get("pending") if isinstance(state.get("pending"), dict) else {}
+        state["pending"] = {key: info for key, info in old_pending.items() if key == "USDTWD"}
     if plan["yahoo"]:
         series: Optional[dict] = None
         try:

@@ -58,6 +58,8 @@ from zoneinfo import ZoneInfo
 
 import requests
 
+import market_us_switch
+
 logger = logging.getLogger("stock_picks")
 _TPE = ZoneInfo("Asia/Taipei")
 
@@ -3452,6 +3454,11 @@ TEXT_TOO_LONG = "股票評估：請只打一檔的代號或名稱，例如 /股�
 # 名稱比對刻意收緊（不猜），所以不說「找不到這一檔」（爸媽會以為下市），而是請他只打代號或名稱。
 TEXT_NOT_FOUND = "股票評估：認不出是哪一檔，請只打代號或名稱，例如 /股票 2330、/股票 台積電；美股請打英文代號，例如 /股票 NVDA"
 TEXT_US = "股票評估：美股還不能查，目前只有台股"  # 2026-10-28 起只在美股開關關閉、或美股模組載不進來時用
+# 美股拿掉（2026-12-20，market_us_switch）：美股代號、「美股」「美股推薦」「美股 代號」都回這句
+TEXT_US_REMOVED = "股票評估：美股已經拿掉了，現在只看台股，例如 /股票 2330"
+TEXT_RESERVED_US_REMOVED = "股票評估：看推薦請打 /股票；查台股請打代號或名稱，例如 /股票 2330"  # AI、ETF 這類保留字
+TEXT_NOT_FOUND_TW = "股票評估：認不出是哪一檔，請只打代號或名稱，例如 /股票 2330、/股票 台積電"
+TEXT_PERF_FAILED = "股票推薦：推薦成績暫時出不來，請稍後再試"
 TEXT_US_FAILED = "股票評估：美股暫時查不到，請稍後再試"
 TEXT_US_CARDS_FAILED = "股票推薦：美股推薦和推薦成績暫時出不來，請稍後再試"
 TEXT_OTC_UNAVAILABLE = "股票評估：上櫃資料暫時抓不到，請稍後再試"
@@ -3520,7 +3527,7 @@ def _lookup(snapshot: Snapshot, code: str, deadline: Optional[float]):
             return no_trade_text(snapshot.t)
         if snapshot.otc is None and _FETCH_CODE_RE.fullmatch(code):
             return TEXT_OTC_UNAVAILABLE
-        return TEXT_NOT_FOUND
+        return _text_not_found()
     if not _FETCH_CODE_RE.fullmatch(code):
         return TEXT_UNSUPPORTED
     key = (snapshot.t.isoformat(), code)
@@ -3606,7 +3613,7 @@ def handle(body: str, *, deadline: Optional[float] = None) -> Reply:
     if kind == UNSUPPORTED:
         return Reply(text=TEXT_UNSUPPORTED)
     if code is None:
-        return Reply(text=TEXT_NOT_FOUND)
+        return Reply(text=_text_not_found())
     facts = snapshot.pool.get(code)
     if facts is None:
         found = _lookup(snapshot, code, deadline)
@@ -3620,16 +3627,33 @@ def handle(body: str, *, deadline: Optional[float] = None) -> Reply:
 # ── 美股與推薦成績的轉接（2026-10-28，第 3 段；邏輯都在 stock_picks_us／stock_picks_perf） ─────────
 # 這裡只決定「交給美股」：模組載不進來或出錯，台股照舊，美股回固定句，不讓整個 /股票 掛掉。
 _US_PICKS_WORDS = ("美股", "美股推薦")
+# stock_picks_us.RESERVED 的副本：美股拿掉時不載入美股模組也認得（test_stock_picks_us_removed 檢查兩邊一樣）
+_US_RESERVED_WORDS = frozenset({"AI", "ETF", "US", "USA", "OK", "HELP", "BUY", "SELL"})
 _PERF_WORDS = ("成績", "推薦成績")
 _US_FORCE_PREFIX = "美股"
 # 台股快照還沒有時認不得台股名稱：這幾個純英文的台股簡稱（不分大小寫、去掉 -KY）不當成美股代號（10/22 的名稱索引）。
 _TW_ASCII_NAMES = frozenset({"abc", "aes", "amax", "gis", "iet", "ikka", "jpp", "linepay", "tpk"})
 
 
+def _text_not_found() -> str:
+    """認不出代號時的句子：美股拿掉時（2026-12-20）不再提「美股請打英文代號」。"""
+    return TEXT_NOT_FOUND if market_us_switch.us_enabled() else TEXT_NOT_FOUND_TW
+
+
+def _us_removed_reply(symbol: Optional[str]) -> Reply:
+    """美股拿掉時（2026-12-20）：美股代號一律固定句；AI、ETF 這類保留字回看推薦的提示。不載入美股模組。"""
+    if isinstance(symbol, str) and symbol in _US_RESERVED_WORDS:
+        return Reply(text=TEXT_RESERVED_US_REMOVED)
+    return Reply(text=TEXT_US_REMOVED)
+
+
 def _us_command(text: str, deadline: Optional[float]) -> Optional[Reply]:
     """「美股」「美股推薦」→ 美股推薦卡＋成績卡；「成績」「推薦成績」→ 成績卡；「美股 代號」→ 強制查美股
-    （台股英文名和美股代號撞名時用，例如 AES、GIS）。都不是回 None。中間有空白也算（「美股 推薦」）。"""
+    （台股英文名和美股代號撞名時用，例如 AES、GIS）。都不是回 None。中間有空白也算（「美股 推薦」）。
+    美股拿掉時（2026-12-20）：「美股…」一律固定句，「成績」照舊（成績卡只列台股）。"""
     compact = "".join(text.split()).strip(_TRAILING_PUNCT)
+    if not market_us_switch.us_enabled() and compact.startswith(_US_FORCE_PREFIX):
+        return Reply(text=TEXT_US_REMOVED)
     try:
         if compact in _US_PICKS_WORDS:
             import stock_picks_us
@@ -3655,6 +3679,8 @@ def _us_command(text: str, deadline: Optional[float]) -> Optional[Reply]:
         raise
     except Exception as exc:
         logger.error("stock picks us command failed error_type=%s", type(exc).__name__)
+        if not market_us_switch.us_enabled():
+            return Reply(text=TEXT_PERF_FAILED)  # 拿掉時能走到這裡的只有「成績」
         return Reply(text=TEXT_US_CARDS_FAILED if compact in _US_PICKS_WORDS + _PERF_WORDS else TEXT_US_FAILED)
     return None
 
@@ -3679,7 +3705,11 @@ def _us_only_symbol(text: str) -> Optional[str]:
 
 
 def _us_detail(symbol: Optional[str], deadline: Optional[float]) -> Reply:
-    """美股單檔：保留字回提示；模組載不進來回舊句；出錯回固定句。"""
+    """美股單檔：保留字回提示；模組載不進來回舊句；出錯回固定句。美股拿掉時（2026-12-20）回固定句。"""
+    if not market_us_switch.us_enabled():
+        if symbol is None:
+            return Reply(text=_text_not_found())
+        return _us_removed_reply(symbol)
     try:
         import stock_picks_us
     except Exception as exc:

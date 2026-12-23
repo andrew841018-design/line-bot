@@ -44,6 +44,7 @@ from typing import Mapping, Optional, Sequence
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
+import market_us_switch
 import stock_card_check
 import stock_db_ro
 import stock_picks
@@ -1809,7 +1810,7 @@ def _tick(stop: threading.Event, now: float) -> float:
     _ensure_loaded()
     _prepare_worker_side(now)
     delay = float(POLL_S)
-    if ENABLED:
+    if ENABLED and market_us_switch.us_enabled():  # 美股拿掉時（2026-12-20）不跑美股這一輪（不打 Yahoo）
         try:
             delay = _us_round(stop, now)
         except Exception as exc:  # 最外層接住：記成失敗並退避，不讓執行緒停掉
@@ -2079,6 +2080,8 @@ def _lookup(symbol: str, snapshot: Optional[UsSnapshot], deadline: Optional[floa
 # ── 回覆（hook 呼叫；只讀記憶體） ───────────────────────────────────────────────────────
 def handle_symbol(symbol, *, deadline: Optional[float] = None) -> stock_picks.Reply:
     """美股單檔：開關關 → 舊句；池裡、快照有更新、不是 ⚪ → 直接出卡；其他即時查。卡片沒過自我檢查 → 固定句。"""
+    if not market_us_switch.us_enabled():  # 美股拿掉（2026-12-20）
+        return stock_picks.Reply(text=stock_picks.TEXT_US_REMOVED)
     if not ENABLED:
         return stock_picks.Reply(text=stock_picks.TEXT_US)
     if not isinstance(symbol, str) or not _SYMBOL_RE.fullmatch(symbol):
@@ -2138,15 +2141,16 @@ def extend_picks_reply(reply: stock_picks.Reply) -> stock_picks.Reply:
     台股卡組照原樣，不在後面多一張「計算中」；要看美股的狀態打「/股票 美股」。"""
     if not ENABLED:
         return reply
+    us_on = market_us_switch.us_enabled()  # 美股拿掉時（2026-12-20）只接台股成績卡
     try:
         flex = reply.flex
         if not isinstance(flex, dict) or flex.get("type") != "carousel" or not isinstance(flex.get("contents"), list):
             return reply
         _ensure_loaded()
-        if _snapshot is None and _perf_result is None:
+        if (_snapshot is None or not us_on) and _perf_result is None:
             return reply
         cards, words = [], None
-        if _snapshot is not None:
+        if _snapshot is not None and us_on:
             cards, words, _ = _us_section(_wall())
             if not all(_card_ok(card) for card in cards):
                 return reply
@@ -2175,6 +2179,8 @@ def extend_picks_reply(reply: stock_picks.Reply) -> stock_picks.Reply:
 
 def us_reply() -> stock_picks.Reply:
     """「/股票 美股」：美股推薦卡＋成績卡。"""
+    if not market_us_switch.us_enabled():  # 美股拿掉（2026-12-20）
+        return stock_picks.Reply(text=stock_picks.TEXT_US_REMOVED)
     if not ENABLED:
         return stock_picks.Reply(text=TEXT_PHASE3_OFF)
     _ensure_loaded()
@@ -2193,14 +2199,18 @@ def us_reply() -> stock_picks.Reply:
 
 
 def perf_reply() -> stock_picks.Reply:
-    """「/股票 成績」：成績卡（只讀記憶體裡的結果）。"""
+    """「/股票 成績」：成績卡（只讀記憶體裡的結果）。美股拿掉時（2026-12-20）卡上只列台股，失敗句不提美股。"""
     if not ENABLED:
+        if not market_us_switch.us_enabled():
+            # 美股拿掉時 TEXT_PHASE3_OFF（「美股推薦和推薦成績暫時關閉」）會提到美股：改回不提美股的失敗句（2026-12-22 事後審查 AP12）
+            return stock_picks.Reply(text=stock_picks.TEXT_PERF_FAILED)
         return stock_picks.Reply(text=TEXT_PHASE3_OFF)
     _ensure_loaded()
+    failed = stock_picks.TEXT_US_CARDS_FAILED if market_us_switch.us_enabled() else stock_picks.TEXT_PERF_FAILED
     perf = _perf_card()
     if perf is None or not _card_ok(perf[0], perf[1]):
-        return stock_picks.Reply(text=stock_picks.TEXT_US_CARDS_FAILED)
-    return stock_picks.Reply(flex=perf[0], alt_text=perf[1], fallback_text=stock_picks.TEXT_US_CARDS_FAILED)
+        return stock_picks.Reply(text=failed)
+    return stock_picks.Reply(flex=perf[0], alt_text=perf[1], fallback_text=failed)
 
 
 # ── 狀態（每日維護、部署檢查） ─────────────────────────────────────────────────────────
@@ -2220,7 +2230,9 @@ def status_summary(now: Optional[float] = None) -> dict:
     else:  # 另開的程序（每日維護）：被擋的數從工作狀態檔讀（背景每一輪併進去）
         snapshot, w = _load_snapshot_file(now), _load_worker_file(now)
         rejected, rejected_at = w.cards_rejected, w.cards_rejected_at
-    if not (ENABLED and enabled_now()):
+    if not market_us_switch.us_enabled():
+        status = "removed"  # 美股拿掉（2026-12-20）：每日維護看到這個是正常的，perf.* 照看
+    elif not (ENABLED and enabled_now()):
         status = "disabled"
     elif snapshot is None:
         status = "no_snapshot"

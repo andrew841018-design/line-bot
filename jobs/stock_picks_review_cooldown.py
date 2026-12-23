@@ -140,7 +140,10 @@ def format_lines(entries: dict, ledger_state: str = "ok") -> list[str]:
 
         return [HEAD, f"・{returns.ledger_reason(ledger_state)}：這週先不算"]
     lines = [HEAD]
+    us_reported = pool.us_reported()
     for key in COOLDOWN_FAMILIES:
+        if key == pool.FAMILY_US and not us_reported:  # 美股拿掉（2026-12-20）：不再有新推薦，不列
+            continue
         lines += family_lines(pool.FAMILY_BY_KEY[key], entries.get(key, ()))
     return lines
 

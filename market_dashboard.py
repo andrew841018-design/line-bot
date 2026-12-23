@@ -46,6 +46,7 @@ from zoneinfo import ZoneInfo
 
 import market_calc
 import market_paths
+import market_us_switch
 import output_validator
 
 logger = logging.getLogger("market_dashboard")
@@ -113,6 +114,14 @@ ELECTION_LAST_DAY = date(2027, 2, 1)  # Kalshi 結算上限；過了一律當本
 SUMMARY_CARDS: tuple[tuple[str, str], ...] = (
     ("重點摘要", "_card_digest"),
     ("美股", "_card_us"),
+    ("台股", "_card_tw"),
+    ("期權與資金", "_card_flow"),
+    ("宏觀與事件", "_card_macro"),
+)
+# 美股拿掉後（2026-12-20，ops/state/line_bot_us_removal_20261220/PLAN.md §2）的摘要輪播：沒有「美股」那張。開關在
+# market_us_switch（呼叫時讀）；上面的 SUMMARY_CARDS 與 SUMMARY_CARD_COUNT 是開關打開時用的，原樣留著
+SUMMARY_CARDS_US_REMOVED: tuple[tuple[str, str], ...] = (
+    ("重點摘要", "_card_digest"),
     ("台股", "_card_tw"),
     ("期權與資金", "_card_flow"),
     ("宏觀與事件", "_card_macro"),
@@ -188,6 +197,23 @@ TEXT_USAGE = "\n".join(
         TEXT_DISCLAIMER,
     )
 )
+# 美股拿掉後（2026-12-20）的固定句：美股細節、美股期權圖、13F（舊卡片的按鈕還在聊天紀錄裡）都回這一句，不讀快照
+TEXT_US_REMOVED = "盤勢：美股已經拿掉了，現在看得到台股、台指期權、通膨、新聞、季節性、選舉"
+TEXT_USAGE_US_REMOVED = "\n".join(
+    (
+        "盤勢：指令用法",
+        f"/盤勢 → {len(SUMMARY_CARDS_US_REMOVED)} 張摘要卡（{'、'.join(name for name, _builder in SUMMARY_CARDS_US_REMOVED)}）",
+        "/盤勢 0050 → 台股細節",
+        "/盤勢 期權 → 台指期權細節",
+        "/盤勢 通膨 → 通膨細節（消費者物價、損益兩平通膨）",
+        "/盤勢 台指 圖 → 台指期權圖",
+        "/盤勢 新聞、/盤勢 季節性、/盤勢 選舉",
+        TEXT_DISCLAIMER,
+    )
+)
+# 季節性只剩加權指數時的註記：market_calc.TEXT_SEASON_NOTE 的前半句（後半句講 S&P 與 SOXX）；來源只有 FinMind
+TEXT_SEASON_NOTE_TW = "歷史統計，不是今年的預測"
+TEXT_SEASON_SOURCE_TW = "來源：FinMind（加權指數）"
 
 # 程式自己的句子不能有的字（PLAN §6）：market_calc 的表再加幾個同義的；固定免責句是精確例外，
 # 13F 的「加碼／減碼」描述機構、允許。「買進／賣出」不列：描述部位要用（「假設造市商…賣出賣權」）。
@@ -686,6 +712,32 @@ def _flex_reply(card: dict, alt_text: str, *, summary: bool = False, render_erro
         logger.error("market dashboard card over budget bytes=%d bubbles=%d", card_bytes(card), len(bubbles))
         return Reply(text=TEXT_CARD_FAILED, render_errors=render_errors)
     return Reply(flex=card, alt_text=alt_text, fallback_text=TEXT_CARD_FAILED, render_errors=render_errors)
+
+
+def _us_on() -> bool:
+    """美股開關（market_us_switch.US_ENABLED，呼叫時讀）：False＝美股已經拿掉（2026-12-20）。"""
+    return market_us_switch.us_enabled()
+
+
+def _summary_cards() -> tuple[tuple[str, str], ...]:
+    """這一次摘要輪播的卡：開關打開時是 SUMMARY_CARDS（測試會換掉它，所以每次讀模組屬性），拿掉美股時少美股那張。"""
+    return SUMMARY_CARDS if _us_on() else SUMMARY_CARDS_US_REMOVED
+
+
+def _swipe_text(count: int) -> str:
+    """第一張的副標：count 張卡時「往左滑還有 count-1 張」（count＝SUMMARY_CARD_COUNT 時就是 TEXT_SWIPE）。"""
+    return f"往左滑還有 {count - 1} 張"
+
+
+def _usage_text() -> str:
+    return TEXT_USAGE if _us_on() else TEXT_USAGE_US_REMOVED
+
+
+def _is_us_command(kind: str, sym: Optional[str]) -> bool:
+    """美股細節（VOO、QQQ、SOXX）、13F（parse_command 只把美股 ETF 給 F13；0050 是 NO_13F）、台指以外的期權圖。"""
+    if kind in (ETF, F13):
+        return True
+    return kind == CHART and sym != "台指"
 
 
 def _page(index: int, total: int = SUMMARY_CARD_COUNT) -> str:
@@ -1348,7 +1400,7 @@ def _futures_line(ctx: _Ctx, view: _View, main_day: Optional[date]) -> tuple[str
 
 def _margin_line(ctx: _Ctx, main_day: Optional[date]) -> tuple[str, str]:
     """台股融資常和卡片標題（美股資料日）差一天：不同天就在台股那段標日期（太寬改用「台股 10/17 +12.3 億」）。"""
-    tw, us = ctx.row("tw.margin"), ctx.row("us.margin")
+    tw = ctx.row("tw.margin")
     dated: Optional[str] = None
     suffix = ""
     if tw.fresh:
@@ -1359,6 +1411,9 @@ def _margin_line(ctx: _Ctx, main_day: Optional[date]) -> tuple[str, str]:
             dated = f"台股 {_md(tw.data_date)} {_signed(change, 1)} 億"
     else:
         tw_text = f"台股{ctx.gap(tw, short=True)}"
+    if not _us_on():  # 美股拿掉後（2026-12-20）：只寫台股
+        return _fit(f"融資：{tw_text}{suffix}", f"融資：{dated}" if dated else None, f"融資：{tw_text}"), GRAY
+    us = ctx.row("us.margin")
     if us.fresh:
         yoy = _num(us.values.get("yoy_pct"), -100, 10000)
         us_text = f"美股年增 {_pct(yoy, 0)}" if yoy is not None else "美股暫缺"
@@ -1369,7 +1424,22 @@ def _margin_line(ctx: _Ctx, main_day: Optional[date]) -> tuple[str, str]:
     ), GRAY
 
 
+def _card_flow_tw(ctx: _Ctx, head: str, subtitle: Optional[str] = None) -> dict:
+    """美股拿掉後（2026-12-20）的期權與資金：台指選擇權、外資台指期、台股融資；標題日期看期交所兩列。"""
+    txo, fut = ctx.row("tw.options"), ctx.row("tw.futures")
+    main_day = _latest_day([txo, fut])
+    rows = [_txo_line(ctx, txo, main_day), _futures_line(ctx, fut, main_day), _margin_line(ctx, main_day)]
+    return _summary_bubble(
+        _title(head, main_day, views=[txo, fut]),
+        rows,
+        subtitle=subtitle,
+        buttons=(("期權與資金細節", "/盤勢 期權"), ("台指期權圖", "/盤勢 台指 圖")),
+    )
+
+
 def _card_flow(ctx: _Ctx, head: str, subtitle: Optional[str] = None) -> dict:
+    if not _us_on():
+        return _card_flow_tw(ctx, head, subtitle)
     vix, qqq, soxx = ctx.row("macro.VIX"), ctx.row("us.options.QQQ"), ctx.row("us.options.SOXX")
     txo, fut = ctx.row("tw.options"), ctx.row("tw.futures")
     # 美股兩列都沒有日期（過期或暫缺）時，標題改用期交所兩列的日期：每一列都有日期可以對（SOXX 那一列和標題不同天就自己標日期）
@@ -1412,6 +1482,7 @@ _MACRO = {
     "SPY_DD": ("標普500 距高點", "SPY 價格代理"),
 }
 _YIELDS = ("UST3M", "UST10Y")
+_MACRO_US_REMOVED = ("UST3M", "UST10Y", "USDTWD")  # 美股拿掉後（2026-12-20）新聞第 3 張的宏觀數字只剩這三格
 
 
 def _etf_proxy(key: str, values: dict) -> Optional[str]:
@@ -1544,9 +1615,13 @@ def _events(ctx: _Ctx) -> list[tuple[str, datetime, bool]]:
     view = ctx.row("events.next")
     if not view.fresh:
         return []
+    us_on = _us_on()
     found = []
     for item in _list(view.values.get("items"), EVENTS_SCAN_MAX):
         if not isinstance(item, dict):
+            continue
+        # 美股拿掉後（2026-12-20）只列 FOMC：經濟日曆與財報日停抓了，上線前那份快照裡的也不列
+        if not us_on and item.get("kind") != "fomc":
             continue
         moment = _moment(item.get("at"))
         if moment is None or moment.timestamp() < ctx.now:
@@ -1722,12 +1797,11 @@ def _trump_line(ctx: _Ctx) -> tuple[str, str]:
 
 
 def _card_macro(ctx: _Ctx, head: str, subtitle: Optional[str] = None) -> dict:
-    rows = [
-        _yield_line(ctx),
-        _macro_pair_line(ctx, "DXY", "WTI"),
-        _macro_pair_line(ctx, "GOLD", "BTC"),
-        _event_line(ctx),
-    ]
+    rows = [_yield_line(ctx)]
+    if _us_on():  # 美股拿掉後（2026-12-20）不列美元、油價、黃金、比特幣
+        rows.append(_macro_pair_line(ctx, "DXY", "WTI"))
+        rows.append(_macro_pair_line(ctx, "GOLD", "BTC"))
+    rows.append(_event_line(ctx))
     election = _election_line(ctx)
     if election:
         rows.append(election)
@@ -1765,6 +1839,12 @@ _DIGEST_US_EVIDENCE = (
     "macro.VIX",
     "macro.UST10Y",
 )
+
+
+def _digest_us_evidence() -> tuple[str, ...]:
+    """美股「預期的最新場次」的備援證據（progress.us_expected_day 沒有時才用）。美股拿掉後（2026-12-20）只剩 10 年債：
+    停掉的 ETF、期權、VIX 列會一直舊下去（不新鮮的本來就不算），也不讓每日維護以外的地方去讀它們。"""
+    return _DIGEST_US_EVIDENCE if _us_on() else ("macro.UST10Y",)
 _DIGEST_TW_EVIDENCE = ("tw.taiex", "tw.inst3", "tw.etf.0050", "tw.turnover", "tw.ad")
 
 
@@ -1978,7 +2058,7 @@ def _digest_rate_row(ctx: _Ctx) -> tuple[str, str]:
         bp = _digest_bp(change)
         move = "（持平）" if bp == 0 else f"（{bp:+d}bp）"
     # 資料日比預期的最新場次舊 → 「利率 10/23：…」（F2-1）；放不下先丟變動，日期留著
-    stamp = _digest_stamp([view.data_date], _digest_expected_day(ctx, "us_expected_day", _DIGEST_US_EVIDENCE))
+    stamp = _digest_stamp([view.data_date], _digest_expected_day(ctx, "us_expected_day", _digest_us_evidence()))
     yield_text = _plain_pct(value, 2)
     return _fit(f"利率{stamp}：{TEXT_DIGEST_10Y} {yield_text}{move}", f"利率{stamp}：{TEXT_DIGEST_10Y} {yield_text}"), GRAY
 
@@ -2026,8 +2106,10 @@ def _digest_notes(ctx: _Ctx, infl: Optional[_InflView] = None) -> list[str]:
        這時 ① 不列 10 年債（摘要上沒有它，I1）。infl 是 None（預設；第 4 列退回 10 年債）時和以前逐字相同；
     ⑥ 第 6 列是川普壓力指數 → 「不是退讓的機率」和來源兩句（F2-2）；第 6 列退回「川普近 48 小時」→ 川普壓力指數的狀態句
        （過期／暫缺，F2-14：不然摘要上任何地方都看不出指數不見了）。"""
-    etfs = [ctx.row(f"us.etf.{sym}") for sym in US_ETFS]
-    taiex, vix, ust = ctx.row("tw.taiex"), ctx.row("macro.VIX"), ctx.row("macro.UST10Y")
+    # 美股拿掉後（2026-12-20）：不寫美股、VIX、期權的資料日，也沒有暫定收盤、美股的「尚未取得」與牆距
+    us_on = _us_on()
+    etfs = [ctx.row(f"us.etf.{sym}") for sym in US_ETFS] if us_on else []
+    taiex, ust = ctx.row("tw.taiex"), ctx.row("macro.UST10Y")
     parts = []
     days = [view.data_date for view in etfs if _digest_etf_state(view) in _DIGEST_MA and view.data_date]
     if days:
@@ -2035,9 +2117,10 @@ def _digest_notes(ctx: _Ctx, infl: Optional[_InflView] = None) -> list[str]:
         parts.append(f"美股 {_md(low)}" if low == high else f"美股 {_md(low)} 至 {_md(high)}")
     if taiex.data_date and any(fact is not None for fact in _digest_taiex_facts(taiex)):
         parts.append(f"台股 {_md(taiex.data_date)}")
-    if vix.data_date and _digest_vix_value(vix) is not None:
+    vix = ctx.row("macro.VIX") if us_on else None
+    if vix is not None and vix.data_date and _digest_vix_value(vix) is not None:
         parts.append(f"VIX {_md(vix.data_date)}")
-    _risk, _color, wall_symbol = _digest_risk(ctx)
+    wall_symbol = _digest_risk(ctx)[2] if us_on else None
     if wall_symbol is not None:
         wall_day = ctx.row(f"us.options.{wall_symbol}").data_date
         if wall_day:
@@ -2053,7 +2136,8 @@ def _digest_notes(ctx: _Ctx, infl: Optional[_InflView] = None) -> list[str]:
         notes.append(base_gap)
     if any(view.fresh and view.provisional for view in etfs):
         notes.append(market_calc.TEXT_PROVISIONAL_CLOSE)
-    us_notice, tw_notice = _us_notice(ctx), _tw_notice(ctx)
+    us_notice = _us_notice(ctx) if us_on else None
+    tw_notice = _tw_notice(ctx)
     if us_notice:
         notes.append(f"美股 {us_notice}")
     if tw_notice:
@@ -2076,14 +2160,18 @@ def _card_digest(ctx: _Ctx, head: str, subtitle: Optional[str] = None) -> dict:
     第 4 列與 footer 共用同一個通膨判斷 _infl_view（2026-10-30 批 2，PLAN_b2_v2 §1、§2、B7）：可用 → 通膨句＋BLS 句；None（CPI 過期、
     暫缺、不可用、讀的時候出錯）→ 10 年債句＋原本的 footer，整張和以前逐字相同，只有按鈕不同（Andrew 10/29 定案：不補狀態句）。"""
     infl = _infl_view(ctx)
-    rows = [
-        _digest_us_row(ctx),
-        _digest_tw_row(ctx),
-        _digest_risk_row(ctx),
-        _digest_rate_row(ctx) if infl is None else _digest_infl_row(infl),
-        _digest_event_row(ctx),
-        _digest_trump_row(ctx),
-    ]
+    rate_row = _digest_rate_row(ctx) if infl is None else _digest_infl_row(infl)
+    if _us_on():
+        rows = [
+            _digest_us_row(ctx),
+            _digest_tw_row(ctx),
+            _digest_risk_row(ctx),
+            rate_row,
+            _digest_event_row(ctx),
+            _digest_trump_row(ctx),
+        ]
+    else:  # 美股拿掉後（2026-12-20）4 列：台股、利率／通膨、事件、川普（美股與風險兩列只有美股資料）
+        rows = [_digest_tw_row(ctx), rate_row, _digest_event_row(ctx), _digest_trump_row(ctx)]
     made = ctx.generated()
     title = f"{head}｜{_md(made.date())} {made:%H:%M} 更新" if made else f"{head}｜資料暫缺"
     return _summary_bubble(
@@ -2108,8 +2196,23 @@ def _oneliner_alt(ctx: _Ctx, row_id: str, pattern: re.Pattern[str]) -> Optional[
     return text if isinstance(text, str) and pattern.fullmatch(text) else None
 
 
+def _summary_alt_tw(ctx: _Ctx) -> str:
+    """altText 的台股那段：符合固定句型的一句話，否則「台股加權指數 +0.52%」或「台股資料過期／暫缺」。"""
+    taiex = ctx.row("tw.taiex")
+    tw = _oneliner_alt(ctx, "oneliner.tw", _ONELINER_TW_RE)
+    if tw is None:
+        change = _num(taiex.values.get("chg_pct"), -100, 1000) if taiex.fresh else None
+        tw = f"台股加權指數 {_pct(change, 2)}" if change is not None else "台股資料" + (
+            "過期" if taiex.status == STALE else "暫缺")
+    return tw
+
+
 def _summary_alt(ctx: _Ctx) -> str:
     """altText：開頭直接寫狀態（只有固定句型、程式算的數字與日期）。"""
+    if not _us_on():  # 美股拿掉後（2026-12-20）：只寫台股與它的資料日
+        tw_day = _latest_day([ctx.row("tw.taiex")])
+        stamp = f"｜資料 {_md(tw_day)}" if tw_day else ""
+        return f"{ALT_PREFIX}{_summary_alt_tw(ctx)}{stamp}"
     voo, taiex = ctx.row("us.etf.VOO"), ctx.row("tw.taiex")
     us = _oneliner_alt(ctx, "oneliner.us", _ONELINER_US_RE)
     if us is not None:
@@ -2120,11 +2223,7 @@ def _summary_alt(ctx: _Ctx) -> str:
         us = f"美股 VOO {status}" if status else "美股資料" + ("過期" if voo.status == STALE else "暫缺")
     if any(view.fresh and view.provisional for view in used):
         us += market_calc.TEXT_PROVISIONAL  # 通知預覽也看得出收盤是暫定值（2026-10-24 審查 r9b gp1）
-    tw = _oneliner_alt(ctx, "oneliner.tw", _ONELINER_TW_RE)
-    if tw is None:
-        change = _num(taiex.values.get("chg_pct"), -100, 1000) if taiex.fresh else None
-        tw = f"台股加權指數 {_pct(change, 2)}" if change is not None else "台股資料" + (
-            "過期" if taiex.status == STALE else "暫缺")
+    tw = _summary_alt_tw(ctx)
     # 美股與台股的資料日常差一天（台北下午台股已收、美股還是前一天）：不同天就各寫各的，同一天才合寫一個日期
     us_day, tw_day = _latest_day([voo]), _latest_day([taiex])
     if us_day is not None and tw_day is not None and us_day != tw_day:
@@ -2137,10 +2236,12 @@ def _summary_alt(ctx: _Ctx) -> str:
 
 def _summary_reply(ctx: _Ctx) -> Reply:
     """摘要輪播：順序、頁碼、第一張的「往左滑」都來自 SUMMARY_CARDS；每一張各自隔離，壞的換成固定短卡、其他照送。"""
+    cards = _summary_cards()  # 美股拿掉後少一張（2026-12-20）：頁碼與「往左滑」照這一次實際的張數算
+    total = len(cards)
     parts = [
-        (f"{name}{_page(position)}", globals()[builder]) for position, (name, builder) in enumerate(SUMMARY_CARDS, 1)
+        (f"{name}{_page(position, total)}", globals()[builder]) for position, (name, builder) in enumerate(cards, 1)
     ]
-    bubbles, errors = _guarded_bubbles(ctx, parts, TEXT_SWIPE, max_bytes=SUMMARY_BUBBLE_MAX_BYTES)
+    bubbles, errors = _guarded_bubbles(ctx, parts, _swipe_text(total), max_bytes=SUMMARY_BUBBLE_MAX_BYTES)
     # altText 也各自隔離（2026-10-28 批 1 審查 F2-11）：它壞了只退回固定句、記進 render_errors，輪播照送；
     # 以前它出錯會讓整個 /盤勢 回「資料準備中」，把程式出錯說成資料還沒好
     try:
@@ -2713,7 +2814,24 @@ def _options_tw_bubble(ctx: _Ctx, head: str, subtitle: Optional[str]) -> dict:
     )
 
 
+def _options_tw_only(ctx: _Ctx) -> Reply:
+    """美股拿掉後（2026-12-20）的 /盤勢 期權：台指選擇權與外資台指期一張，沒有頁碼與「往左滑」；CFTC（標普、那指期貨）、
+    美股融資與它們的註記一起拿掉。牆的三句說明照美股卡：台指的牆也是現價 ±15% 內未平倉最多的履約價（market_calc.txo_walls，
+    現價＝期交所資料日那天的加權收盤）；「未平倉推定前一交易日結算」講的是 CBOE，不放。"""
+    bubble = _bubble(
+        "台指期權與資金",
+        _tw_option_rows(ctx),
+        notes=(market_calc.TEXT_WALL_RANGE, market_calc.TEXT_WALL_DEF, market_calc.TEXT_MAX_PAIN),
+        buttons=(("台指期權圖", "/盤勢 台指 圖"),),
+    )
+    day = _latest_day([ctx.row("tw.options"), ctx.row("tw.futures")])
+    alt = f"{ALT_PREFIX}期權與資金細節" + (f"｜資料 {_md(day)}" if day else "")
+    return _flex_reply(bubble, alt)
+
+
 def _options_detail(ctx: _Ctx) -> Reply:
+    if not _us_on():
+        return _options_tw_only(ctx)
     bubbles, errors = _guarded_bubbles(
         ctx, [("美股期權（1/2）", _options_us_bubble), ("台指期權與資金（2/2）", _options_tw_bubble)], "往左滑還有 1 張")
     day = _latest_day([ctx.row("us.options.QQQ"), ctx.row("macro.VIX")])
@@ -3204,7 +3322,7 @@ def _taco_line(ctx: _Ctx, *, dated: bool = True) -> str:
     number = _signed(values["value"], 1)
     word = market_calc.TACO_STATUS_WORDS.get(values["status_key"])
     rank = market_calc.TEXT_TACO_RANK.format(p=values["percentile"])
-    expected = _digest_expected_day(ctx, "us_expected_day", _DIGEST_US_EVIDENCE) if dated else None
+    expected = _digest_expected_day(ctx, "us_expected_day", _digest_us_evidence()) if dated else None
     stamp = _digest_stamp([view.data_date], expected)
     return _fit(
         f"{name}{stamp} {number}（{word}，{rank}）" if word else None,
@@ -3253,7 +3371,7 @@ def _taco_detail_notes(ctx: _Ctx) -> list[str]:
 
 def _macro_rows(ctx: _Ctx) -> list[dict]:
     rows = [_text("宏觀數字", size="xl", weight="bold")]
-    for key in _MACRO:
+    for key in _MACRO if _us_on() else _MACRO_US_REMOVED:
         view = ctx.row(f"macro.{key}")
         if not view.fresh:
             zh, en = _MACRO[key]
@@ -3662,6 +3780,7 @@ def _sox_nodes(v: dict, month: int, midterm: bool) -> list[dict]:
 
 def _season_detail(ctx: _Ctx) -> Reply:
     view = ctx.row("season.now")
+    us_on = _us_on()  # 美股拿掉後（2026-12-20）只留加權指數那一組
     body: list[dict] = []
     month = _count(view.values.get("month"), 12) if view.fresh else None
     if view.fresh and month:
@@ -3683,13 +3802,17 @@ def _season_detail(ctx: _Ctx) -> Reply:
             tw_sections.append(("加權指數第四季", v.get("taiex_q4")))
             if midterm:
                 tw_sections.append((f"期中選舉年的 {month} 月（加權指數）", v.get("taiex_midterm")))
-        # 四組由上而下：SOXX 自身（Andrew 看的標的）、SOX 長歷史、標普500、加權指數；組與組之間一條線
-        groups = [
-            _soxx_nodes(v, month, midterm),
-            _sox_nodes(v, month, midterm),
-            [node for label, stats in sections for node in _season_nodes(label, stats)],
-            [node for label, stats in tw_sections for node in _season_nodes(label, stats)],
-        ]
+        tw_group = [node for label, stats in tw_sections for node in _season_nodes(label, stats)]
+        if us_on:
+            # 四組由上而下：SOXX 自身（Andrew 看的標的）、SOX 長歷史、標普500、加權指數；組與組之間一條線
+            groups = [
+                _soxx_nodes(v, month, midterm),
+                _sox_nodes(v, month, midterm),
+                [node for label, stats in sections for node in _season_nodes(label, stats)],
+                tw_group,
+            ]
+        else:
+            groups = [tw_group]
         for index, group in enumerate(groups):
             if index:
                 body.append(_sep())
@@ -3700,7 +3823,7 @@ def _season_detail(ctx: _Ctx) -> Reply:
         "季節性" + (f"（{month} 月）" if month else "") + "｜歷史統計",
         body,
         notes=(market_calc.TEXT_SEASON_NOTE, market_calc.TEXT_SEASON_SEMI_NOTE, market_calc.TEXT_SEASON_BASIS_NOTE,
-               TEXT_SEASON_SOURCE),
+               TEXT_SEASON_SOURCE) if us_on else (TEXT_SEASON_NOTE_TW, TEXT_SEASON_SOURCE_TW),
     )
     alt = f"{ALT_PREFIX}季節性" + (f"（{month} 月）" if month else "") + "｜歷史統計"
     return _flex_reply(bubble, alt)
@@ -3843,8 +3966,10 @@ def handle(body: str, *, now: Optional[float] = None, paths: Optional[market_pat
         moment = _now(now)
         command = parse_command(body)
         if command is None:
-            return Reply(text=TEXT_USAGE)
+            return Reply(text=_usage_text())
         kind, sym = command
+        if not _us_on() and _is_us_command(kind, sym):
+            return Reply(text=TEXT_US_REMOVED)  # 美股拿掉後（2026-12-20）：不讀快照就回
         inst_off = _inst_disabled(paths)  # 機構動向的旗標（2026-10-31）：每次都看；看不到也當停用
         if kind == NO_13F and inst_off:
             return Reply(text=TEXT_NO_13F_0050)
@@ -3962,7 +4087,41 @@ def _outcome_summary(paths: Any, now: float) -> dict:
     out["taco_block_streak"] = _count(data.get("taco_block_streak"), 10**6)  # ocmacro.com 連續被擋的次數（2026-10-28 審查 gp2 N1）
     out["inst_flows"] = _inst_status_summary(data.get("inst_flows"))  # 機構動向每個來源的狀態（2026-11-06 複審 R2-3-1）
     out["inst_status_error"] = _safe_kind(data.get("inst_status_error"))
+    # 美股拿掉後（2026-12-20，PLAN_v3 §4）：開關、這一輪跑到的停用任務（應為空）、停掉的美股 obs 最後一次寫成功的時間
+    # （上線後不該再前進）。舊版 job、壞值 → None
+    out["us_enabled"] = _flag(data.get("us_enabled"))
+    ran = data.get("us_stopped_ran")
+    out["us_stopped_ran"] = sorted({name for name in _list(ran, 50) if _safe_kind(name)}) if isinstance(ran, list) else None
+    out["us_obs_last_success_at"] = _num(data.get("us_obs_last_success_at"), 0, 10**11)
+    out["us_host_refused"] = _host_refused(data)
     return out
+
+
+# 預測市場的 4 個選舉任務（market_pipeline_misc 照 market_sources_misc.PREDICTION_MARKETS 登記）。bot 端不能 import
+# market_sources_*，這裡抄一份，test_market_dashboard_us_removed 和真的名單比對
+_PREDICTION_MARKET_TASKS = frozenset({
+    "election.kalshi.house", "election.kalshi.senate", "election.polymarket.house", "election.polymarket.senate",
+})
+
+
+def _host_refused(data: dict) -> list:
+    """被主機規則擋下（kind＝host）的任務名（2026-12-22 事後審查 AP9）：美股拿掉後還在用的任務打到已拿掉的主機時，
+    第一次就要看得到，不等 failing 的連 3 次（週、月頻任務要好幾週）。不看 fail_streak；看 kind（最後一次執行的結果，
+    任務沒到期的輪次也留著）或這一輪的 this_run。預測市場閘門是封鎖時（job 寫的 prediction_markets_blocked；舊版 job
+    沒有這個鍵也當封鎖，和 market_pipeline_misc._prediction_blocked 一樣只有明確的 False 算解除）那 4 個選舉任務不列：
+    封鎖中它們的 kind 一直是 host 是預期的。開關開著時照樣算（主機不在白名單也是 host）。"""
+    elections_blocked = data.get("prediction_markets_blocked") is not False
+    refused = set()
+    for name, info in list(_dict(data.get("tasks")).items())[:200]:
+        if not _safe_kind(name):
+            continue
+        info = _dict(info)
+        if info.get("kind") != "host" and info.get("this_run") != "host":
+            continue
+        if elections_blocked and name in _PREDICTION_MARKET_TASKS:
+            continue
+        refused.add(name)
+    return sorted(refused)
 
 
 def status_summary(now: Optional[float] = None, paths: Optional[market_paths.Paths] = None) -> dict:
@@ -3980,7 +4139,8 @@ def _status_summary(moment: float, paths: Any) -> dict:
     summary: dict = {"disabled": _disabled(paths), "snapshot": "missing", "generated_at": None,
                      "publish_age_s": None, "publish_late": None, "rows_total": 0, "rows_stale": [],
                      "rows_missing": [], "rows_unexpected": [], "charts_stale": [], "external_dropped": 0,
-                     "us_members": None}
+                     "us_members": None, "us_enabled": _us_on()}
+    us_on = summary["us_enabled"]
     try:
         summary["outcome"] = _outcome_summary(paths, moment)
     except Exception as exc:
@@ -4002,6 +4162,8 @@ def _status_summary(moment: float, paths: Any) -> dict:
         if row_id not in known:
             summary["rows_unexpected"].append(row_id)
             continue
+        if not us_on and not _monitored_when_us_removed(row_id):
+            continue  # 美股拿掉後（2026-12-20）停掉的列會一直過期或暫缺，不報
         status = ctx.row(row_id).status
         if status == STALE:
             summary["rows_stale"].append(row_id)
@@ -4009,7 +4171,7 @@ def _status_summary(moment: float, paths: Any) -> dict:
             summary["rows_missing"].append(row_id)
     summary["rows_total"] = len(ctx.rows)
     charts = _dict(snapshot.get("charts"))
-    for key in market_calc.CHART_KEYS:
+    for key in market_calc.CHART_KEYS if us_on else _CHART_KEYS_US_REMOVED:
         stale_after = _num(_dict(charts.get(key)).get("stale_after"))
         if stale_after is None or moment > stale_after:
             summary["charts_stale"].append(key)
@@ -4019,9 +4181,7 @@ def _status_summary(moment: float, paths: Any) -> dict:
     problems: list[str] = []
     bubble_errors: set[str] = set()
     try:
-        for kind, sym in ((SUMMARY, None), (ETF, "VOO"), (ETF, "QQQ"), (ETF, "SOXX"), (TW, None), (OPTIONS, None),
-                          (NEWS, None), (SEASON, None), (ELECTION, None), (F13, "VOO"), (F13, "QQQ"), (F13, "SOXX"),
-                          (INFL, None)):
+        for kind, sym in _STATUS_COMMANDS if us_on else _STATUS_COMMANDS_US_REMOVED:
             bubble_errors.update(_DETAILS[kind](ctx, sym).render_errors)
     except Exception as exc:
         problems.append(f"unexpected:{type(exc).__name__}")
@@ -4030,9 +4190,28 @@ def _status_summary(moment: float, paths: Any) -> dict:
     if problems:
         summary["render_error"] = ";".join(problems)
     summary["external_dropped"] = ctx.dropped
-    progress = ctx.progress()
+    progress = ctx.progress() if us_on else None  # 美股成分股的回補進度：拿掉美股後不報
     summary["us_members"] = list(progress) if progress else None
     return summary
+
+
+# 每日維護巡一遍的指令（第 13 個是 /盤勢 通膨，放最後：它丟例外時前面的都已經跑過）
+_STATUS_COMMANDS = ((SUMMARY, None), (ETF, "VOO"), (ETF, "QQQ"), (ETF, "SOXX"), (TW, None), (OPTIONS, None),
+                    (NEWS, None), (SEASON, None), (ELECTION, None), (F13, "VOO"), (F13, "QQQ"), (F13, "SOXX"),
+                    (INFL, None))
+# 美股拿掉後（2026-12-20，PLAN_v2 §3）：只巡還在的指令；每日維護只看這些列與台指的圖（其他列會一直過期或暫缺）
+_STATUS_COMMANDS_US_REMOVED = ((SUMMARY, None), (TW, None), (OPTIONS, None), (NEWS, None), (SEASON, None),
+                               (ELECTION, None), (INFL, None))
+_US_REMOVED_MONITORED_ROWS = frozenset({
+    "macro.UST3M", "macro.UST10Y", "macro.USDTWD", "macro.TACO", "events.next", "season.now", "election",
+    "oneliner.tw", "contra.tw",
+})
+_US_REMOVED_MONITORED_PREFIXES = ("tw.", "us.infl.", "trump.", "news.")
+_CHART_KEYS_US_REMOVED = ("TXO",)
+
+
+def _monitored_when_us_removed(row_id: str) -> bool:
+    return row_id in _US_REMOVED_MONITORED_ROWS or row_id.startswith(_US_REMOVED_MONITORED_PREFIXES)
 
 
 # 這個模組會讀的列（job 依 market_calc.ROW_IDS 寫；test_market_dashboard 檢查兩邊一致）

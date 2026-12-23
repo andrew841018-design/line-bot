@@ -417,3 +417,17 @@ def test_daily_memory_excludes_market_rows():
     assert daily_memory._private_bot_reply(member_labels.BOT_USER_ID, "盤勢：美股收在月線上")
     assert daily_memory._private_bot_reply(member_labels.BOT_USER_ID, "盤勢圖：QQQ 期權未平倉")
     assert not daily_memory._private_bot_reply(member_labels.BOT_USER_ID, "今天天氣很好")
+
+
+# ── 美股拿掉（2026-12-20，ops/state/line_bot_us_removal_20261220/）：真的 handle、開關關著 ────────────────────
+@pytest.mark.parametrize("text", ["/盤勢 QQQ", "/盤勢 SOXX 圖", "/盤勢 13F VOO"])
+def test_removed_commands_reply_the_fixed_sentence_without_a_push(text, monkeypatch):
+    import market_dashboard
+    import market_us_switch
+
+    monkeypatch.setattr(market_us_switch, "US_ENABLED", False)
+    reply, _cancel, _add, _handle = _routed(text, monkeypatch, handle=market_dashboard.handle)
+    args, kwargs = reply.call_args
+    assert args[1] == market_dashboard.TEXT_US_REMOVED
+    assert kwargs["allow_push_fallback"] is False and kwargs.get("flex_card") is None
+    assert main._prepare_outbound_text(market_dashboard.TEXT_US_REMOVED) == market_dashboard.TEXT_US_REMOVED

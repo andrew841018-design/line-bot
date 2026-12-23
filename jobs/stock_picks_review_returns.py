@@ -870,7 +870,7 @@ def _h_line(h: int, stats: Stats, bench: str, *, with_pool: bool = True) -> str:
 def format_lines(report: Performance, ledger_state: str, horizons: Sequence[int]) -> list[str]:
     lines = [HEAD]
     pending = missing = 0
-    for family in pool.FAMILIES:  # 台股 AI、美股、對照組（和【資料收集】同一張表、同一個順序）
+    for family in pool.reported_families():  # 台股 AI、美股、對照組（和【資料收集】同一張表、同一個順序；美股拿掉時沒有美股）
         entries = report.entries.get(family.key, [])
         stats = {h: stats_of(entries, h) for h in horizons}
         pending += sum(s.p_pending for s in stats.values())

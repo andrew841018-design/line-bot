@@ -2234,3 +2234,59 @@ def test_card_size_table(world):
                      f" with_page_buttons={paged}")
     print("\n[card sizes]\n" + "\n".join(lines))
     assert len(lines) == 18  # 批 2 加 /盤勢 通膨、機構動向加 /盤勢 13F 0050
+
+
+# ── 美股拿掉（2026-12-20，ops/state/line_bot_us_removal_20261220/PLAN_v2.md §6）：同一個世界、開關關著重畫 ─────────
+# 世界是開關開著時收集與發布的（美股列都在），關著時卡片照樣不能出錯、不能超過大小、要過 main 的閘門；美股的 9 個指令回固定句。
+US_REMOVED_TEXTS = tuple(text for text in market_dashboard.SHIPPED_MARKET_TEXTS
+                         if market_dashboard._is_us_command(*market_dashboard.parse_command(text[len("/盤勢"):])))
+
+
+@pytest.fixture
+def us_off(monkeypatch):
+    import market_us_switch
+
+    monkeypatch.setattr(market_us_switch, "US_ENABLED", False)
+    market_dashboard.clear_cache()
+    yield
+    market_dashboard.clear_cache()
+
+
+def _reply_removed(world: World, text: str) -> Any:
+    market_dashboard.clear_cache()
+    return market_dashboard.handle(text[len("/盤勢"):], now=world.final_now, paths=world.paths)
+
+
+def test_the_removed_list_is_the_nine_us_commands():
+    assert US_REMOVED_TEXTS == ("/盤勢 VOO", "/盤勢 QQQ", "/盤勢 SOXX", "/盤勢 QQQ 圖", "/盤勢 SPY 圖", "/盤勢 SOXX 圖",
+                                "/盤勢 13F QQQ", "/盤勢 13F VOO", "/盤勢 13F SOXX")
+
+
+@pytest.mark.parametrize("text", market_dashboard.SHIPPED_MARKET_TEXTS)
+def test_every_shipped_command_replies_within_line_limits_when_us_is_removed(world, us_off, text):
+    reply = _reply_removed(world, text)
+    if text in US_REMOVED_TEXTS:
+        assert (reply.text, reply.flex, reply.images) == (market_dashboard.TEXT_US_REMOVED, None, None)
+        return
+    assert _reply_problems(world, text, reply, fresh=True) == []
+
+
+@pytest.mark.parametrize("text", [t for t in market_dashboard.SHIPPED_MARKET_TEXTS
+                                  if not t.endswith("圖") and t not in US_REMOVED_TEXTS])
+def test_every_card_passes_mains_real_flex_gate_when_us_is_removed(world, us_off, text):
+    import main
+
+    reply = _reply_removed(world, text)
+    main._validated_flex_card_message(reply.alt_text, reply.flex)
+    assert main._prepare_outbound_text(reply.alt_text) == reply.alt_text
+    if reply.fallback_text:
+        assert main._prepare_outbound_text(reply.fallback_text) == reply.fallback_text
+    paged = card_pages.with_page_button(reply.flex, LONG_PAGE_URL)
+    assert len(json.dumps(paged, ensure_ascii=False).encode("utf-8")) <= card_pages.MAX_CARD_BYTES
+
+
+def test_status_summary_is_clean_when_us_is_removed(world, us_off):
+    summary = market_dashboard.status_summary(now=world.final_now, paths=world.paths)
+    assert summary["us_enabled"] is False and summary["us_members"] is None
+    assert not summary.get("render_error") and summary["rows_unexpected"] == []
+    assert [row for row in summary["rows_stale"] if not market_dashboard._monitored_when_us_removed(row)] == []

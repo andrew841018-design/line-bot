@@ -74,6 +74,7 @@ from pathlib import Path
 from typing import Iterable, Optional, Sequence
 from zoneinfo import ZoneInfo
 
+import market_us_switch
 import stock_db_ro
 import stock_picks
 
@@ -1250,6 +1251,7 @@ TEXT_COMPUTING = "推薦成績計算中，請稍後再按一次"
 TEXT_METHOD = (f"算法：推薦隔天收盤，到之後第 {'、'.join(str(h) for h in CARD_HORIZONS)} 個交易日的收盤；"
                "同一檔連續被推薦會算好幾次")
 TEXT_BASIS = f"台股含股利（除權息還原）、和 {TW_BENCHMARK} 比；美股只算股價、和 {US_BENCHMARK} 比"
+TEXT_BASIS_TW = f"台股含股利（除權息還原）、和 {TW_BENCHMARK} 比"  # 美股拿掉時（2026-12-20）
 TEXT_PAST = f"過去的表現不代表以後；{stock_picks.TEXT_DISCLAIMER}"
 _GRAY = "#555555"
 _MARKET_NAME = {TW: "台股", US: "美股"}
@@ -1298,6 +1300,11 @@ def _market_lines(market: str, info: dict) -> list[dict]:
     return lines
 
 
+def _shown_markets() -> tuple:
+    """卡上列哪些市場：美股拿掉時（2026-12-20）只列台股。結果檔照舊兩個市場都算、都驗（格式不變，回滾不用重算）。"""
+    return (TW, US) if market_us_switch.us_enabled() else (TW,)
+
+
 def perf_bubble(result: Optional[dict]) -> dict:
     """成績卡（標題「股票推薦：推薦成績」）；result 是 None 或格式不對 →「推薦成績計算中」。"""
     checked = _checked_or_none(result)
@@ -1306,11 +1313,12 @@ def perf_bubble(result: Optional[dict]) -> dict:
         footer = [stock_picks._text(stock_picks.TEXT_DISCLAIMER, size="sm", color=_GRAY)]
         return stock_picks._bubble(TITLE, None, body, footer)
     body: list[dict] = []
-    for market in (TW, US):
+    for market in _shown_markets():
         if body:
             body.append(stock_picks._separator())
         body += _market_lines(market, checked["markets"][market])
-    footer = [stock_picks._text(text, size="sm", color=_GRAY) for text in (TEXT_METHOD, TEXT_BASIS, TEXT_PAST)]
+    basis = TEXT_BASIS if market_us_switch.us_enabled() else TEXT_BASIS_TW
+    footer = [stock_picks._text(text, size="sm", color=_GRAY) for text in (TEXT_METHOD, basis, TEXT_PAST)]
     return stock_picks._bubble(TITLE, None, body, footer)
 
 
@@ -1331,4 +1339,4 @@ def perf_alt_text(result: Optional[dict]) -> str:
     head = f"{stock_picks.PREFIX}只供參考｜推薦成績｜"
     if checked is None:
         return head + "計算中，請稍後再按一次"
-    return head + "｜".join(_alt_part(m, checked["markets"][m]) for m in (TW, US))
+    return head + "｜".join(_alt_part(m, checked["markets"][m]) for m in _shown_markets())

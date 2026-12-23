@@ -559,6 +559,15 @@ def _run(ctx):
 
 register(Task(name="us.fake_jobs_import", group="core", due=lambda ctx: True, run=_run, budget_s=5))
 """,
+    # 美股拿掉（2026-12-22 事後審查 AP11／AP19）：登記一個 STOPPED_TASKS 的精確名，在 worker 裡跑到就留標記。
+    # 開關關著：worker 的過濾要讓它一次都不跑；開關開著（_us_on_in_children）：它要跑，證明 worker 也看到開關是開的
+    "fake_stopped_tasks": _FAKE_HEADER + """
+def _stopped(ctx):
+    _mark("stopped_ran")
+    return "ok"
+
+register(Task(name="us.vix", group="core", due=lambda ctx: True, run=_stopped, budget_s=5))
+""",
     "fake_publisher": _FAKE_HEADER + """
 def publish(store, paths, *, now):
     _mark("published")
@@ -596,6 +605,34 @@ def _start(job_env, *, pipelines="fake_ok_tasks", publisher="fake_publisher", co
     proc = subprocess.Popen(argv, env=job_env.env, cwd=str(WORK), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     job_env.started.append(proc)
     return proc
+
+
+# 美股拿掉（2026-12-20）：conftest 只在本程序把 market_us_switch 打開；job 和它的 worker 是新的直譯器，照出貨的預設是關。
+# 要測美股（開關開著）的行為時，把這個 sitecustomize 放進子程序的 PYTHONPATH（job_env 的 mods），worker 也會吃到。
+_US_ON_SITECUSTOMIZE = """\"\"\"測試用（test_market_snapshot_job）：子程序裡把美股開關打開。先照常跑原本的 sitecustomize（Homebrew 的 sys.path 整理）。\"\"\"
+import importlib.machinery
+import importlib.util
+import os
+import sys
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_REST = [p for p in sys.path if os.path.abspath(p or os.curdir) != _HERE]
+_SPEC = importlib.machinery.PathFinder.find_spec("sitecustomize", _REST)
+if _SPEC is not None and _SPEC.loader is not None:
+    _ORIG = importlib.util.module_from_spec(_SPEC)
+    _SPEC.loader.exec_module(_ORIG)
+sys.path.insert(0, {work!r})
+try:
+    import market_us_switch
+finally:
+    sys.path.remove({work!r})
+market_us_switch.US_ENABLED = True
+"""
+
+
+def _us_on_in_children(job_env) -> None:
+    mods = Path(job_env.env["PYTHONPATH"])
+    (mods / "sitecustomize.py").write_text(_US_ON_SITECUSTOMIZE.format(work=str(WORK)), encoding="utf-8")
 
 
 def _finish(proc, timeout=60.0) -> int:
@@ -644,12 +681,14 @@ def _all_enumerated(value) -> bool:
 
 
 def test_full_run_writes_an_enumerated_outcome(job_env):
+    _us_on_in_children(job_env)
     with market_store.Store(job_env.paths.history_db) as seed:  # market_pipeline_us 的 market-info 核對結果
         seed.put_obs("us.calendar.check", {"T": "2026-10-16", "mismatches": ["is_business_day", "closing_time", "壞字"]},
                      data_date="2026-10-16")
-    proc = _start(job_env, pipelines="fake_ok_tasks,fake_missing_pipeline_xyz,fake_jobs_import_tasks")
+    proc = _start(job_env, pipelines="fake_ok_tasks,fake_missing_pipeline_xyz,fake_jobs_import_tasks,fake_stopped_tasks")
     assert _finish(proc) == 0, proc.stderr_text
     assert _marks(job_env, "ok_ran") and _marks(job_env, "boom_ran") and _marks(job_env, "published")
+    assert _marks(job_env, "stopped_ran")  # worker 也看到開關是開的（停用任務照跑）；sitecustomize 沒進 worker 就會少這個
     raw = job_env.paths.outcome.read_text()
     assert stat.S_IMODE(os.stat(job_env.paths.outcome).st_mode) == 0o600
     assert "secret" not in raw and "zq-leak-77" not in raw and "free text" not in raw
@@ -663,7 +702,10 @@ def test_full_run_writes_an_enumerated_outcome(job_env):
     }
     assert outcome["modules"] == {
         "fake_ok_tasks": "ok", "fake_missing_pipeline_xyz": "missing", "fake_jobs_import_tasks": "ok",
+        "fake_stopped_tasks": "ok",
     }
+    assert outcome["us_enabled"] is True and outcome["us_stopped_ran"] is None  # 監督程序也看到開關是開的
+    assert outcome["tasks"]["us.vix"]["this_run"] == "ok"
     assert _marks(job_env, "jobs_import_ran")  # 從 jobs.market_snapshot 登記的任務也在同一份登錄表
     assert outcome["tasks"]["us.fake_jobs_import"]["kind"] == "ok"
     assert outcome["tasks"]["us.fake_boom"]["kind"] == "unexpected:TypeError"
@@ -880,13 +922,17 @@ def test_outcome_reports_how_far_us_data_lags(job_env):
     （都是整數），每日維護從 status_summary 讀；日曆欄位照樣在。"""
     from datetime import date
 
+    _us_on_in_children(job_env)
+
     with market_store.Store(job_env.paths.history_db) as seed:
         for symbol in ("VOO", "QQQ", "SOXX", "SPY"):
             seed.upsert_closes("us", symbol, [(date(2026, 10, 13), 100.0, 1), (date(2026, 10, 14), 100.0, 1)], "nasdaq")
         seed.put_obs("us.hist.status", {"D": "2026-10-15", "members_last": "2026-10-13", "vendor": 2},
                      data_date="2026-10-15")
-    assert _finish(_start(job_env)) == 0
+    assert _finish(_start(job_env, pipelines="fake_ok_tasks,fake_stopped_tasks")) == 0
+    assert _marks(job_env, "stopped_ran")  # worker 也看到開關是開的（2026-12-22 事後審查 AP19）
     outcome = _outcome(job_env)
+    assert outcome["us_enabled"] is True
     # --now＝美東 10/16 06:00 → 最新收完的是 10/15（10/15 16:30 美東收完，到 --now 13.5 小時）
     assert outcome["us_etf_lag_sessions"] == 1 and 13.5 * 3600 <= outcome["us_etf_lag_s"] < 13.5 * 3600 + 120
     assert outcome["us_members_lag_sessions"] == 2 and outcome["us_hist_vendor"] == 2
@@ -954,3 +1000,22 @@ def test_a_marker_write_failure_still_runs_the_task(env, monkeypatch, caplog):
 def test_framework_keys_list_the_in_flight_marker():
     """2026-10-23 審查 r7b F8：框架自己會寫 in_flight（run_task 寫、_record 清），說明用的常數要列出來。"""
     assert "in_flight" in market_tasks.FRAMEWORK_KEYS
+
+
+def test_full_run_with_the_shipped_switch_reports_us_removed(job_env):
+    """美股拿掉（2026-12-20）：不放 sitecustomize＝出貨的預設（關），job 和 worker 都照它跑。舊的 Nasdaq 核對結果不報、
+    美股落後不算、us_enabled 是 false、沒有停用任務被跑到（每日維護第 12 點看這幾個鍵）；台股任務照跑。"""
+    with market_store.Store(job_env.paths.history_db) as seed:
+        seed.put_obs("us.calendar.check", {"T": "2026-10-16", "mismatches": ["is_business_day", "closing_time"]},
+                     data_date="2026-10-16")
+    proc = _start(job_env, pipelines="fake_ok_tasks,fake_stopped_tasks")
+    assert _finish(proc) == 0, proc.stderr_text
+    outcome = json.loads(job_env.paths.outcome.read_text())
+    # 2026-12-22 事後審查 AP11：以前只登記 us.fake_*，us_stopped_ran == [] 恆真；現在有登記停用的 us.vix，
+    # worker 的過濾失效時標記會出現、us_stopped_ran 會有 us.vix
+    assert _marks(job_env, "ok_ran") and _marks(job_env, "stopped_ran") == []
+    assert "us.vix" not in outcome["tasks"]
+    assert outcome["us_enabled"] is False and outcome["us_stopped_ran"] == []
+    assert outcome["calendar_mismatch"] == []
+    assert outcome["us_etf_lag_sessions"] is None and outcome["us_members_lag_sessions"] is None
+    assert outcome["tasks"]["tw.fake_ok"]["kind"] == "ok"

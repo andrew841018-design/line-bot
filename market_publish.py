@@ -45,6 +45,7 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 import market_calc
 import market_calendar
 import market_paths
+import market_us_switch
 
 _ET = market_calc.ET
 _TPE = market_calc.TPE
@@ -74,6 +75,12 @@ ELECTION_RESULT_DAYS = 7  # 結果出來後顯示幾天
 ELECTION_STATE_TASK = "publish.election"  # store.task_state：第一次看到選舉結果的時間
 # 來源多久沒成功就不再保證列表是「最新的」（之後那列算過期）：經濟日曆每天抓，FOMC、財報日每週
 EVENT_SOURCE_MAX_AGE_S = {"econ": 36 * 3600.0, "fomc": 8 * 86400.0, "earnings": 8 * 86400.0}
+# 美股拿掉後（2026-12-20，ops/state/line_bot_us_removal_20261220/PLAN_v2.md §2）事件只剩 FOMC：經濟日曆與財報日停抓。
+# FOMC 一年 8 次、間隔可到 7 週，45 天內可能一個都沒有，所以看 60 天；聯準會的行程每週抓一次，3 週沒更新才算過期
+EVENT_HORIZON_DAYS_FOMC_ONLY = 60
+EVENT_FOMC_ONLY_MAX_AGE_S = 21 * 86400.0
+# 台幣的代理來源（market_pipeline_misc.SOURCE_FX，test_market_us_removed 檢查兩邊一樣）：期交所的匯率跟台股的交易日
+SOURCE_FX_TAIFEX = "代理：期交所匯率"
 FEED_LAG_AT_LEAST_S = 1.5 * 3600.0  # 川普存檔超過這麼久沒抓到：計數標「（至少）」
 
 US, TW = "us", "tw"
@@ -414,6 +421,8 @@ def publish(store: Any, paths: Any, *, now: float, charts: Any = None) -> dict:
         "rows": ctx.rows,
         "charts": chart_entries,
         "progress": ctx.progress,
+        # 美股開關（2026-12-20，PLAN_v3 §5）：戰情室看到 false 才在 SOXX 大漲大跌通知的位置寫「已停用」；缺鍵＝維持現況
+        "us_enabled": market_us_switch.us_enabled(),
     }
     outcome.update(_row_summary(ctx))
     outcome["charts"] = chart_outcome
@@ -2056,8 +2065,9 @@ def _macro_taco(ctx: _Ctx, row_id: str) -> RowResult:
 _MACRO_KEYS = ("DXY", "WTI", "BRENT", "GOLD", "SILVER", "BTC", "USDTWD", "RUT", "DJI", "IXIC", "MOVE")
 
 
-def _macro_daily(ctx: _Ctx, found: dict, latest: date) -> RowResult:
-    """market_pipeline_misc 的一格日線：值、日變化（已照 §18.8 只在前一筆＝前一個交易日時給）、資料日、來源。"""
+def _macro_daily(ctx: _Ctx, found: dict, latest: date, kind: str = market_calc.KIND_US_DAILY) -> RowResult:
+    """market_pipeline_misc 的一格日線：值、日變化（已照 §18.8 只在前一筆＝前一個交易日時給）、資料日、來源。
+    latest＝最晚收哪一天、kind＝照哪個市場的交易日判過期（預設美股；美股拿掉後期交所的台幣用台股的，見 _macro_misc）。"""
     payload = found["payload"]
     source = payload.get("source") if isinstance(payload.get("source"), str) else ""
     day, value = _iso_day(payload.get("date")), _num(payload.get("value"))
@@ -2070,8 +2080,7 @@ def _macro_daily(ctx: _Ctx, found: dict, latest: date) -> RowResult:
     if day is None or value is None or not source:
         raise _Unavailable("missing")
     values = {"value": value, "chg": change, "chg_pct": change_pct, "source": source}
-    return RowResult(values, data_date=day, stale_after=ctx.stale(market_calc.KIND_US_DAILY, day), source=source,
-                     basis="日收盤")
+    return RowResult(values, data_date=day, stale_after=ctx.stale(kind, day), source=source, basis="日收盤")
 
 
 @_rows(*(f"macro.{key}" for key in _MACRO_KEYS))
@@ -2080,6 +2089,12 @@ def _macro_misc(ctx: _Ctx, row_id: str) -> RowResult:
     found = ctx.obs(OBS_MACRO.format(key))
     if found is None:
         raise _Unavailable("missing")
+    # 美股拿掉後（2026-12-20，PLAN_v2 §2）台幣改從期交所來：資料日是台股的交易日，用台股的最新場次與交易日判過期
+    # （台灣連假、美股照開時不會顯示過期；美股休市、台股開盤那天也收得進來）。上線前存的 Yahoo 台幣照舊用美股的
+    payload = found.get("payload")
+    taifex = isinstance(payload, dict) and payload.get("source") == SOURCE_FX_TAIFEX
+    if key == "USDTWD" and taifex and not market_us_switch.us_enabled():
+        return _macro_daily(ctx, found, ctx.tw_day(), market_calc.KIND_TW_DAILY)
     return _macro_daily(ctx, found, ctx.us_day())
 
 
@@ -2104,11 +2119,17 @@ def _econ_kind(name: Optional[str]) -> str:
 
 @_rows("events.next")
 def _events(ctx: _Ctx, row_id: str) -> RowResult:
-    sources = {name: ctx.obs(obs_id) for name, obs_id in
-               (("fomc", OBS_US_FOMC), ("econ", OBS_US_ECON), ("earnings", OBS_US_EARNINGS))}
+    us_on = market_us_switch.us_enabled()
+    if us_on:
+        wanted = (("fomc", OBS_US_FOMC), ("econ", OBS_US_ECON), ("earnings", OBS_US_EARNINGS))
+        horizon_days = EVENT_HORIZON_DAYS
+    else:  # 美股拿掉後（2026-12-20）：只看聯準會；停掉的經濟日曆與財報日不讀（會一直舊下去）
+        wanted = (("fomc", OBS_US_FOMC),)
+        horizon_days = EVENT_HORIZON_DAYS_FOMC_ONLY
+    sources = {name: ctx.obs(obs_id) for name, obs_id in wanted}
     if not any(sources.values()):
         raise _Unavailable("missing")
-    horizon = ctx.now + EVENT_HORIZON_DAYS * 86400
+    horizon = ctx.now + horizon_days * 86400
     grace = market_calc.EVENT_GRACE.total_seconds()
     items: list[dict] = []
 
@@ -2120,7 +2141,7 @@ def _events(ctx: _Ctx, row_id: str) -> RowResult:
         if isinstance(meeting, dict):
             add(_epoch(meeting.get("decision_utc")), "fomc", "FOMC")
     seen_kinds: set[tuple[str, float]] = set()
-    for day_items in ((sources["econ"] or {}).get("payload", {}).get("days") or {}).values():
+    for day_items in ((sources.get("econ") or {}).get("payload", {}).get("days") or {}).values():
         for entry in day_items if isinstance(day_items, list) else []:
             if not isinstance(entry, list) or len(entry) != 2:
                 continue
@@ -2131,7 +2152,7 @@ def _events(ctx: _Ctx, row_id: str) -> RowResult:
                     continue
                 seen_kinds.add((kind, at))
             add(at, kind, name)
-    for symbol, entry in ((sources["earnings"] or {}).get("payload", {}).get("symbols") or {}).items():
+    for symbol, entry in ((sources.get("earnings") or {}).get("payload", {}).get("symbols") or {}).items():
         day = _iso_day(entry.get("date")) if isinstance(entry, dict) else None
         if day is None or not isinstance(symbol, str) or not _US_SYMBOL_RE.fullmatch(symbol):
             continue
@@ -2143,16 +2164,19 @@ def _events(ctx: _Ctx, row_id: str) -> RowResult:
                                  item["kind"], item["name"]))
     items = market_calc.keep_events(items, EVENTS_KEEP, lambda item: item["kind"])  # FOMC／CPI／非農一定留
     # 列表的完整性看經濟日曆（每天抓）；它從沒成功過才退而看 FOMC、財報日（每週）
-    econ = sources["econ"]
+    econ = sources.get("econ")
     ages = [("econ", econ)] if econ and isinstance(econ.get("last_success_at"), (int, float)) else [
         (name, found) for name, found in sources.items()
         if found and isinstance(found.get("last_success_at"), (int, float))
     ]
     if not ages:
         raise _Unavailable("missing")
-    limits = [float(found["last_success_at"]) + EVENT_SOURCE_MAX_AGE_S[name] for name, found in ages]
+    max_age = EVENT_SOURCE_MAX_AGE_S if us_on else {"fomc": EVENT_FOMC_ONLY_MAX_AGE_S}
+    limits = [float(found["last_success_at"]) + max_age[name] for name, found in ages]
     if items:  # 第一個事件過了 2 小時，「下一個事件」就要換（§18.9）
         limits.append(ctx.stale(market_calc.KIND_EVENT, items[0]["at"]))
+    if not us_on:
+        return RowResult({"items": items}, data_date=None, stale_after=min(limits), source="聯準會", basis="只列 FOMC")
     return RowResult({"items": items}, data_date=None, stale_after=min(limits),
                      source="聯準會、Nasdaq 經濟日曆、Nasdaq 財報日", basis="財報日只有日期")
 

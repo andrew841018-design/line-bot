@@ -798,7 +798,12 @@ def test_does_not_import_the_us_module_or_market_jobs():
     imported = {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
     imported |= {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module}
     assert "stock_picks_us" not in imported and "main" not in imported
-    assert not any(name.startswith("market_") for name in imported)
+    # 美股開關（2026-12-20）是唯一例外：它是不 import 任何東西的常數模組，不會帶進盤勢 job 或網路
+    assert not any(name.startswith("market_") for name in imported - {"market_us_switch"})
+    switch = ast.parse((Path(perf.__file__).parent / "market_us_switch.py").read_text(encoding="utf-8"))
+    switch_imports = {alias.name for node in ast.walk(switch) if isinstance(node, ast.Import) for alias in node.names}
+    switch_imports |= {node.module for node in ast.walk(switch) if isinstance(node, ast.ImportFrom) and node.module}
+    assert switch_imports <= {"__future__"}
 
 
 # ── 實作後審查（P3／P4）補的 ─────────────────────────────────────────────────

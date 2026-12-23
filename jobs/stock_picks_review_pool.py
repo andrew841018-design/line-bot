@@ -114,6 +114,20 @@ FAMILY_WHERE = tuple((family.key, family.where) for family in FAMILIES)  # (族,
 FAMILY_BY_KEY = {family.key: family for family in FAMILIES}
 
 
+def us_reported() -> bool:
+    """週報要不要寫美股那一族（2026-12-20 Andrew 拿掉美股：market_us_switch，ops/state/line_bot_us_removal_20261220/）。
+    關閉時週報四段的文字都略過美股，只在【資料收集】寫一行已拿掉；收集、成績帳、DB 照舊不動。背景規則連算都不算美股：
+    美股不會再有新推薦，它的試驗版本只會凍住，算進去會讓資料行的天數與「樣本夠 6 期的試驗版本」混進不再變的美股。"""
+    return importlib.import_module("market_us_switch").us_enabled()
+
+
+def reported_families() -> tuple[Family, ...]:
+    """週報要寫的族（FAMILIES 的順序）；美股拿掉時少美股。"""
+    if us_reported():
+        return FAMILIES
+    return tuple(family for family in FAMILIES if family.key != FAMILY_US)
+
+
 @dataclass(frozen=True)
 class Source:
     kind: str  # tw｜tw_ai｜us

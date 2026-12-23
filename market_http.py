@@ -20,6 +20,8 @@ from dataclasses import dataclass
 from typing import Any, Optional, Protocol
 from urllib.parse import urlsplit
 
+import market_us_switch
+
 ALLOWED_HOSTS = frozenset(
     {
         # 美股
@@ -115,6 +117,8 @@ def host_of(url: str) -> Optional[str]:
     host = (parts.hostname or "").lower()
     if host not in ALLOWED_HOSTS:
         return None
+    if host in market_us_switch.US_ONLY_HOSTS and not market_us_switch.us_enabled():
+        return None  # 美股已拿掉（2026-12-20）：在預扣額度與連線之前擋
     paths = ALLOWED_PATHS.get(host)
     if paths is not None and (parts.path not in paths or parts.query):
         return None

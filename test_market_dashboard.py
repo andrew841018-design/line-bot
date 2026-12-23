@@ -1728,7 +1728,8 @@ def test_module_imports_stay_light():
     assert not any(name.startswith("market_sources") for name in imported)
     assert {"market_calc", "market_paths", "output_validator"} <= imported
     # bot 端另外兩個模組（market_calc 只有算 GEX 時才延遲載入 numpy，所以那一項不在這裡禁）
-    for name in ("market_calc.py", "market_paths.py"):
+    # market_us_switch（2026-12-20 美股開關）：bot、job、publish 都 import 它，只能用標準庫（PLAN_v3 §1）
+    for name in ("market_calc.py", "market_paths.py", "market_us_switch.py"):
         found = top_level_imports((HERE / name).read_text(encoding="utf-8"))
         assert not found & NO_NETWORK_DB_OR_MODEL, (name, found & NO_NETWORK_DB_OR_MODEL)
         assert not any(module.startswith("market_sources") for module in found), name
@@ -1746,7 +1747,7 @@ def test_the_import_guard_catches_network_db_and_model_modules_and_nothing_legit
     for statement in (
         "import html", "import json", "import threading", "from datetime import date", "from zoneinfo import ZoneInfo",
         "import market_calc", "import market_paths", "import output_validator", "import unicodedata",
-        "from . import sibling",
+        "import market_us_switch", "from . import sibling",
     ):
         assert not top_level_imports(statement) & NO_NETWORK_DB_OR_MODEL, statement
 
@@ -3913,13 +3914,29 @@ def assigned_tuple(path, name):
     raise AssertionError(f"{name} not found in {path}")
 
 
+SMOKE_RELATIVE = Path("ops") / "state" / "line_bot_market_dashboard_20261017" / "deploy" / "smoke_after_deploy.py"
+
+
+def smoke_script() -> Path | None:
+    """部署用的 smoke（在 repo 外：Data_engineer/ops/state/…/deploy/）。從這支測試往上找，正式目錄和 worktree 都找得到；
+    MARKET_SMOKE_PATH 可以指到還沒換上的新版（上線前核對用）。找不到回 None。以前寫成 HERE.parent / "deploy"，那個資料夾
+    不存在，所以一直只比前兩份（2026-12-20 美股拿掉時發現）。"""
+    override = os.environ.get("MARKET_SMOKE_PATH")
+    if override:
+        return Path(override)
+    for folder in HERE.parents:
+        if (folder / SMOKE_RELATIVE).is_file():
+            return folder / SMOKE_RELATIVE
+    return None
+
+
 def test_the_three_shipped_lists_are_identical_and_the_digest_buttons_are_in_them(md):
     """market_dashboard.SHIPPED_MARKET_TEXTS、test_market_routing 的同名表、deploy/smoke_after_deploy.py 的 SHIPPED 必須是同一份
     （舊卡片一直留在聊天紀錄裡可以點，只能加不能刪）。smoke 在 repo 外（部署資料夾），找不到就只比前兩份。"""
     shipped = md.SHIPPED_MARKET_TEXTS
     assert assigned_tuple(HERE / "test_market_routing.py", "SHIPPED_MARKET_TEXTS") == shipped
-    smoke = HERE.parent / "deploy" / "smoke_after_deploy.py"
-    if smoke.is_file():
+    smoke = smoke_script()
+    if smoke is not None:
         assert assigned_tuple(smoke, "SHIPPED") == shipped
     sent = [action["text"] for action in actions(digest_bubble(md, make_snapshot(NOW)))]  # 摘要第一張的三顆按鈕
     assert sent == ["/盤勢 期權", "/盤勢 新聞", "/盤勢 通膨"]  # 2026-10-30 批 2：「/盤勢 0050」換成「/盤勢 通膨」（Q-B2）

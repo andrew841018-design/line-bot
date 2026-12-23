@@ -24417,6 +24417,35 @@ _HELP_HEALTH_PAGE_ANCHOR = "網址過幾天會換，打不開就再叫一次卡�
 _HELP_HEALTH_PAGE_LINE = "                          爸媽健康卡的網頁比較快失效，刪除紀錄或暫停時也會清掉\n"
 
 
+# 2026-12-20 美股拿掉（ops/state/line_bot_us_removal_20261220/）：開關關著時把投資段講美股的句子換掉。_HELP_TEXT 不動，
+# 回滾只要把開關改回 True。每組 (舊, 新) 的舊字都要在 _HELP_TEXT 裡恰好出現一次（test_help_us_removed.py）。/FCN 照留。
+_HELP_US_REMOVED = (
+    ("；\n                          再來是美股推薦最多 3 檔，最後一張是推薦成績）\n",
+     "；\n                          最後一張是推薦成績）\n"),
+    ("例：/股票 2330、/股票 聯發科、/股票 NVDA\n"
+     "                          美股只認英文代號（例：AAPL、BRK.B、VOO）；和台股英文名撞名時打 /股票 美股 GIS\n",
+     "例：/股票 2330、/股票 聯發科\n"),
+    ("  /股票 美股              只看美股推薦（標普 500 市值前 50 大，4 條都符合才推，最多 3 檔）\n", ""),
+    ("（推薦後 5、20 個交易日，和 0050、SPY 比）", "（推薦後 5、20 個交易日，和 0050 比）"),
+    ("美股、台股盤勢：點選單", "台股盤勢：點選單"),
+    ("  /盤勢 QQQ               單檔細節（VOO、QQQ、SOXX、0050）；也可打 期權、新聞、季節性、選舉、通膨\n",
+     "  /盤勢 0050              台股細節；也可打 期權、新聞、季節性、選舉、通膨\n"),
+    ("  /盤勢 QQQ 圖            期權未平倉與 gamma（假設部位）的圖（SPY、SOXX、台指 也可以）\n",
+     "  /盤勢 台指 圖           台指期權圖\n"),
+    ("  /盤勢 13F QQQ           前十大成分股的機構持股變化（VOO、SOXX 也可以）\n", ""),
+)
+
+
+def _us_removed() -> bool:
+    """美股拿掉的開關（market_us_switch）；模組壞了當作沒拿掉（_HELP_TEXT 原樣：那時 /盤勢 也載不起來）。"""
+    try:
+        import market_us_switch
+
+        return not market_us_switch.us_enabled()
+    except Exception:
+        return False
+
+
 def _health_pages_on() -> bool:
     """爸媽健康卡的大字版網頁開關（整個網頁功能關著也算關）；模組壞了當作關。"""
     try:
@@ -24427,6 +24456,9 @@ def _health_pages_on() -> bool:
 
 def _help_text() -> str:
     text = _HELP_TEXT
+    if _us_removed():
+        for old, new in _HELP_US_REMOVED:
+            text = text.replace(old, new, 1)
     if _health_pages_on():
         text = text.replace(*_HELP_HEALTH_PAGE_CARDS, 1)
         text = text.replace(_HELP_HEALTH_PAGE_ANCHOR, _HELP_HEALTH_PAGE_ANCHOR + _HELP_HEALTH_PAGE_LINE, 1)

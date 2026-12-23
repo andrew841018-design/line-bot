@@ -432,3 +432,25 @@ def test_zero_width_bot_name_with_another_mention_later_in_the_text():
     text = "咪\u200b寶 /股票 2330，是咪寶推薦的嗎"
     body = main._stock_command_body(text, _message(text))
     assert body is not None and body.strip().startswith("2330")
+
+
+# ── 美股拿掉（2026-12-20，ops/state/line_bot_us_removal_20261220/）：真的 handle、開關關著 ────────────────────
+@pytest.mark.parametrize("text", ["/股票 NVDA", "/股票 美股", "/股票 美股 GIS", "/股票 brk.b"])
+def test_real_handle_answers_the_removed_sentence_when_us_is_removed(text, monkeypatch):
+    import market_us_switch
+
+    monkeypatch.setattr(market_us_switch, "US_ENABLED", False)
+    with patch("main._reply") as reply, patch("main._llm_chat", side_effect=AssertionError("no model")):
+        _handle_as_member(_event(_message(text)))
+    args, kwargs = reply.call_args
+    assert args[1] == stock_picks.TEXT_US_REMOVED
+    assert kwargs["allow_push_fallback"] is False and kwargs.get("flex_card") is None
+
+
+def test_real_handle_with_the_switch_on_still_knows_us_symbols(monkeypatch):
+    import market_us_switch
+
+    monkeypatch.setattr(market_us_switch, "US_ENABLED", True)
+    with patch("main._reply") as reply, patch("main._llm_chat", side_effect=AssertionError("no model")):
+        _handle_as_member(_event(_message("/股票 NVDA")))
+    assert reply.call_args.args[1] != stock_picks.TEXT_US_REMOVED

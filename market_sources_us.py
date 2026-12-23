@@ -50,6 +50,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
 import market_calc
+import market_us_switch
 from market_calc import ParseError  # 全專案共用（2026-10-18 拿掉「還沒有 market_calc」時的本地版本）
 
 
@@ -2132,7 +2133,11 @@ def fetch_ssga_spy(*, http: Any = None, ledger: Any = None) -> HoldingList:
 
 
 def fetch_moneydj_holdings(etf: str, *, http: Any = None, ledger: Any = None) -> HoldingList:
-    etfid, _ = _moneydj_etf(etf)
+    etfid, market = _moneydj_etf(etf)
+    if market == "us" and not market_us_switch.us_enabled():
+        import market_http  # noqa: PLC0415 - 和主機被擋時同一種錯誤
+
+        raise market_http.FetchError("host")  # 美股已拿掉；台股 0050 照抓（2026-12-20）
     url = f"{MONEYDJ_URL}?{urlencode({'etfid': etfid})}"
     return parse_moneydj_holdings(_fetch("moneydj", url, http, ledger), etfid)
 

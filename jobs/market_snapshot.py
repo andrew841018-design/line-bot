@@ -66,6 +66,7 @@ import market_http  # noqa: E402
 import market_paths  # noqa: E402
 import market_store  # noqa: E402
 import market_tasks  # noqa: E402
+import market_us_switch  # noqa: E402
 from market_tasks import Context, Task, error_kind, register, type_name  # noqa: E402,F401  轉出去給 pipeline
 
 log = logging.getLogger("market_snapshot")
@@ -362,7 +363,10 @@ def _us_freshness(store: market_store.Store, now: float) -> dict[str, Any]:
       交易日、落後了幾秒（從它之後第一個場次收完、D 換日那一刻算起）；沒有落後是 0。
     - us_members_lag_sessions：成分股最後正式日期的中位數（market_pipeline_us 寫在 us.hist.status）落後幾個交易日。
     - us_hist_vendor：這個 D 遇到 Nasdaq 廠商錯誤的次數。
-    最新場次用這裡的日曆現算：us.hist 退避、沒寫狀態時落後照樣會長。"""
+    最新場次用這裡的日曆現算：us.hist 退避、沒寫狀態時落後照樣會長。
+    美股拿掉時（2026-12-20）四項都是 None：資料不再更新，落後會一直長；每日維護看到 us_enabled 是 false 就不報這四項。"""
+    if not market_us_switch.us_enabled():
+        return {"us_etf_lag_sessions": None, "us_etf_lag_s": None, "us_members_lag_sessions": None, "us_hist_vendor": None}
     payload = (store.get_obs(US_HIST_STATUS_OBS) or {}).get("payload")
     payload = payload if isinstance(payload, dict) else {}
     vendor = payload.get("vendor")
@@ -427,6 +431,31 @@ def _infl_status(store: market_store.Store, now: float) -> dict[str, Any]:
     }
 
 
+# 美股拿掉後還在用的 us.* obs（美債殖利率、聯準會會議、通膨）與宏觀格（台幣、川普指數）：不算「停掉的美股資料」
+_US_KEPT_OBS_PREFIXES = ("us.ust", "us.events.fomc", "us.infl.")
+_US_KEPT_MACRO = ("macro.USDTWD", "macro.TACO")
+
+
+def _us_removed_status(store: market_store.Store, results: dict) -> dict[str, Any]:
+    """美股拿掉後（2026-12-20，ops/state/line_bot_us_removal_20261220/PLAN_v3.md §4）每日維護看的三項：
+    - us_enabled：開關（False＝已拿掉）。
+    - us_stopped_ran：這一輪跑到的停用任務名（應為空 []；不是空的就是過濾失效）。
+    - us_obs_last_success_at：停掉的美股 obs（us.*、macro.* 扣掉還在用的）最後一次寫成功的時間（epoch 秒｜None）；
+      上線之後不該再前進，每日維護拿上線時間比。
+    開關開著時後兩項是 None（不用看）。"""
+    if market_us_switch.us_enabled():
+        return {"us_enabled": True, "us_stopped_ran": None, "us_obs_last_success_at": None}
+    ran = sorted(name for name in results if isinstance(name, str) and name in market_us_switch.STOPPED_TASKS)
+    latest: Optional[float] = None
+    for obs_id in store.obs_ids("us.") + store.obs_ids("macro."):
+        if obs_id.startswith(_US_KEPT_OBS_PREFIXES) or obs_id in _US_KEPT_MACRO:
+            continue
+        stamp = (store.get_obs(obs_id) or {}).get("last_success_at")
+        if isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and math.isfinite(float(stamp)):
+            latest = float(stamp) if latest is None else max(latest, float(stamp))
+    return {"us_enabled": False, "us_stopped_ran": ran, "us_obs_last_success_at": latest}
+
+
 def _taco_status(store: market_store.Store) -> dict[str, Any]:
     """川普壓力指數（ocmacro.com）的來源狀態（2026-10-28 審查 gp2 N1）：taco_block_streak＝連續被擋（429／403）的次數，0＝沒被擋。
     只放一個整數（讀 market_pipeline_taco 存在 task_state 的 block_streak；缺值或壞值當 0）。
@@ -486,7 +515,8 @@ def _inst_status(store: market_store.Store, paths: market_paths.Paths, now: floa
             "fail_streak": streak if isinstance(streak, int) and not isinstance(streak, bool) and streak >= 0 else 0,
             "last_success_at": (float(last) if isinstance(last, (int, float)) and not isinstance(last, bool)
                                 and math.isfinite(float(last)) else None),
-            "enabled": not disabled and host in market_http.ALLOWED_HOSTS,
+            "enabled": (not disabled and host in market_http.ALLOWED_HOSTS
+                        and (market_us_switch.us_enabled() or host not in market_us_switch.US_ONLY_HOSTS)),
         }
 
     out: dict[str, dict] = {}
@@ -498,6 +528,30 @@ def _inst_status(store: market_store.Store, paths: market_paths.Paths, now: floa
     name, obs_id, host = INST_T86
     out[name] = source(name, store.get_obs(obs_id) or {}, host)
     return {"inst_flows": out}
+
+
+def _stopped_now(name: str) -> bool:
+    """美股拿掉時（2026-12-20）這個任務停用：STOPPED_TASKS 的精確名；開關開著時一律 False。
+    _active_tasks（這一輪跑哪些）和 outcome.tasks（每日維護看哪些）用同一個判斷（2026-12-22 事後審查 AP10）。"""
+    return not market_us_switch.us_enabled() and name in market_us_switch.STOPPED_TASKS
+
+
+def _active_tasks() -> list:
+    """這一輪要跑的任務：美股拿掉時（2026-12-20）濾掉 STOPPED_TASKS 的精確名，其他（含 us.ust、us.events.fomc）照跑。
+    任務登記不動（回滾只要切開關）。"""
+    return [task for task in market_tasks.registered() if not _stopped_now(task.name)]
+
+
+def _prediction_markets_blocked() -> bool:
+    """market_sources_misc.PREDICTION_MARKETS_BLOCKED（2026-10-23 台灣封鎖 Polymarket、Kalshi）帶進 outcome：封鎖中那 4 個
+    election.* 任務的 kind 一直是 host 是預期的，market_dashboard 的 us_host_refused 不列它們（2026-12-22 事後審查 AP9；
+    bot 端不能 import market_sources_*，所以由這裡讀）。判斷和 market_pipeline_misc._prediction_blocked 一樣：只有明確的
+    False 算解除封鎖；載不進來也當封鎖。market_sources_misc 載入時不做 I/O，不是 pipeline。"""
+    try:
+        module = importlib.import_module("market_sources_misc")
+    except Exception:  # noqa: BLE001 - 讀不到閘門不能讓 outcome 寫不出來
+        return True
+    return getattr(module, "PREDICTION_MARKETS_BLOCKED", True) is not False
 
 
 def _collect_worker(args: argparse.Namespace, paths: market_paths.Paths, wall: Callable[[], float]) -> int:
@@ -518,7 +572,7 @@ def _collect_worker(args: argparse.Namespace, paths: market_paths.Paths, wall: C
             parent_pid=args.parent_pid,
         )
         ctx.ledger = store.ledger(now_fn=wall, stop_fn=ctx.should_stop)
-        summary = market_tasks.run_collect(ctx)
+        summary = market_tasks.run_collect(ctx, _active_tasks())
         store.set_task_state(
             COLLECT_STATE,
             {
@@ -813,6 +867,10 @@ class Supervisor:
                 out["publish"]["status"] = "failed"
         elif publish == "ok":
             out["publish"]["status"] = "no_state"
+        # 美股拿掉時停用任務不列（和 _active_tasks 同一個判斷，2026-12-22 事後審查 AP10）：collect 失敗時 names 退回上一輪存的
+        # task_names，上線後第一輪那份還是上線前的完整清單，停用任務會帶著舊的 fail_streak 進每日維護的 failing。
+        # 這一輪真的跑到停用任務由 us_stopped_ran 報（它看 results，不看這份清單）
+        names = [name for name in names if isinstance(name, str) and not _stopped_now(name)]
         tasks: dict[str, dict] = {}
         for name in names:
             if not isinstance(name, str):
@@ -833,6 +891,8 @@ class Supervisor:
         check = (store.get_obs(US_CALENDAR_CHECK_OBS) or {}).get("payload")
         mismatches = check.get("mismatches") if isinstance(check, dict) else None
         out["calendar_mismatch"] = sorted({m for m in mismatches if isinstance(m, str)}) if isinstance(mismatches, list) else []
+        if not market_us_switch.us_enabled():
+            out["calendar_mismatch"] = []  # 美股拿掉：Nasdaq market-info 不再核對，舊的核對結果不報（2026-12-20）
         try:
             out.update(_calendar_coverage(store))
         except Exception as exc:  # noqa: BLE001 - 日曆讀不到不能讓 outcome 寫不出來
@@ -842,6 +902,12 @@ class Supervisor:
         except Exception as exc:  # noqa: BLE001 - 一樣不能讓 outcome 寫不出來；值給 None，每日維護的「或是 null」會報
             out.update(us_etf_lag_sessions=None, us_etf_lag_s=None, us_members_lag_sessions=None, us_hist_vendor=None,
                        us_freshness_error=error_kind(exc))
+        try:
+            out.update(_us_removed_status(store, results))
+        except Exception as exc:  # noqa: BLE001 - 同上
+            out.update(us_enabled=market_us_switch.us_enabled(), us_stopped_ran=None, us_obs_last_success_at=None,
+                       us_removed_status_error=error_kind(exc))
+        out["prediction_markets_blocked"] = _prediction_markets_blocked()  # 每日維護的 us_host_refused 用（AP9）
         try:
             out.update(_infl_status(store, self.wall()))
         except Exception as exc:  # noqa: BLE001 - 同上：算不出來不能讓 outcome 寫不出來

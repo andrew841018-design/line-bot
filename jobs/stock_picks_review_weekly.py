@@ -61,6 +61,18 @@ HOLIDAY_WARN_FROM = (12, 1)  # 這天起下一年的表還沒取得，週報最�
 _HOLIDAY_UNUSABLE = ("missing", "unknown_rows", "invalid")  # 成績算不了的狀態（busy、unavailable 只是這次讀不到）
 METHOD = ("算法：推薦隔天收盤進場，看之後第 5／20／60／240 個交易日；"
           "和股票池等權平均比，台股另列 0050、美股另列 SPY。")
+# 美股拿掉後（2026-12-20，ops/state/line_bot_us_removal_20261220/）：週報只在【資料收集】留這一行講美股
+METHOD_TW = "算法：推薦隔天收盤進場，看之後第 5／20／60／240 個交易日；和股票池等權平均比，台股另列 0050。"
+US_REMOVED_LINE = "・美股：已於 12/20 拿掉，紀錄留著、不再更新"
+_MARKET_NAMES = (("tw", "台股"), ("us", "美股"))
+
+
+def _reported_markets() -> tuple[tuple[str, str], ...]:
+    from jobs import stock_picks_review_pool as pool
+
+    if pool.us_reported():
+        return _MARKET_NAMES
+    return (("tw", "台股"),)
 
 
 def report_sunday(now: float) -> Optional[date]:
@@ -232,7 +244,9 @@ def holiday_cutoff(year: int, settle: int, tw_calendar: Sequence[str] = ()) -> d
 _SPOOL_DIR_WORDS = {"missing": "（spool 目錄不在：hook 停著）", "unsafe": "（spool 目錄權限不對：hook 停著）"}
 
 
-def _family_line(info: dict, us_live: bool, spool_dir: str = "ok") -> str:
+def _family_line(info: dict, us_live: bool, spool_dir: str = "ok", us_reported: bool = True) -> str:
+    if info["key"] == "us" and not us_reported:
+        return US_REMOVED_LINE
     if not info["days"]:
         tail = "（美股推薦還沒上線）" if info["key"] == "us" and not us_live else ""
         return f"・{info['label']}：還沒有紀錄{tail}"
@@ -247,7 +261,7 @@ def _family_line(info: dict, us_live: bool, spool_dir: str = "ok") -> str:
 
 def _price_line(prices: dict) -> str:
     parts = []
-    for market, name in (("tw", "台股"), ("us", "美股")):
+    for market, name in _reported_markets():
         info = prices[market]
         missing = info["wanted"] - info["have"]
         have = f"{name} {info['have']} 檔"
@@ -262,7 +276,7 @@ def _perf_line(perf: dict) -> str:
     if perf["state"] != "ok":
         return "【推薦成績卡】成績檔讀不到（格式不對）"
     parts = []
-    for market, name in (("tw", "台股"), ("us", "美股")):
+    for market, name in _reported_markets():
         pairs = perf["counts"].get(market) or []
         if pairs:
             parts.append(name + " " + "、".join(f"{h} 日 {n} 次" for h, n in pairs))
@@ -370,12 +384,13 @@ def build_report(ctx, sunday: date, rules_numbers: Optional[dict] = None) -> str
     from jobs import stock_picks_review_pool as pool
 
     spool_dir = pool.spool_dir_state(ctx.paths.spool)
+    us_reported = pool.us_reported()
     holidays = holiday_status(ctx.paths.market_db, (today.year, today.year + 1))
     settle = calendar_settle_sessions()
     cutoffs = {year: holiday_cutoff(year, settle, calendars.get("tw", ())) for year in holidays}
     lines = [f"📊 股票推薦回測週報（{_md(sunday)}）", *_holiday_warnings(holidays, cutoffs, today),
              "目前只收集資料、只報告，還沒有任何自動修正", "", "【資料收集】"]
-    lines += [_family_line(info, us_live, spool_dir) for info in families] or ["・資料庫還沒有建立"]
+    lines += [_family_line(info, us_live, spool_dir, us_reported) for info in families] or ["・資料庫還沒有建立"]
     if prices is not None:
         lines.append(_price_line(prices))
     lines += ["", _perf_line(perf_status(ctx.paths.perf_result)), _holiday_line(holidays, cutoffs, today)]
@@ -389,7 +404,7 @@ def build_report(ctx, sunday: date, rules_numbers: Optional[dict] = None) -> str
     if rules_section:
         lines += ["", *rules_section]
     lines += ["", "【之後的檢查點】", *_checkpoint_lines(rules_numbers)]
-    lines += ["", METHOD]
+    lines += ["", METHOD if us_reported else METHOD_TW]
     text = "\n".join(lines)
     return text if len(text) <= REPORT_MAX_CHARS else text[:REPORT_MAX_CHARS - 1] + "…"
 
