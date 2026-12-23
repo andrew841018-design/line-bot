@@ -115,3 +115,74 @@ def test_blocked_receipt_does_not_ride_along_and_is_given_up(monkeypatch):
     assert given_up == [(52, "claim-52")]
     assert deleted == []
     assert released == []
+
+
+def test_a_receipt_whose_message_cannot_be_built_is_released_at_once(monkeypatch):
+    """事後審查 BP13（2026-12-23）：組回條訊息丟例外時，這一筆領取要馬上交回（不等領取逾時才晚送）。"""
+    import main
+    import pending_store
+
+    pending_store.save_full({})
+    _patch_fast_path(main, monkeypatch)
+    monkeypatch.setattr(
+        main.memory,
+        "claim_reminder_confirmations",
+        lambda group_id, limit: [
+            {
+                "confirmation_id": 53,
+                "source_ref": "pending_reminder:10",
+                "text": "已新增提醒\n時間：2026-07-16 09:00\n事項：合成事項",
+                "created_at": 1,
+                "claim_token": "claim-53",
+            }
+        ],
+    )
+    released: list = []
+    monkeypatch.setattr(
+        main.memory,
+        "release_reminder_confirmations",
+        lambda group_id, ids: released.extend(ids) or len(ids),
+    )
+    monkeypatch.setattr(
+        main.memory, "give_up_reminder_confirmations", lambda group_id, ids: len(ids), raising=False
+    )
+    real_build = main._text_message_with_mentions
+
+    def build(text, **kwargs):
+        if kwargs.get("validation_source") == "reminder_confirmation_mentions":
+            raise RuntimeError("synthetic formatter bug")
+        return real_build(text, **kwargs)
+
+    monkeypatch.setattr(main, "_text_message_with_mentions", build)
+    captured: dict = {}
+
+    class _FakeMessagingApi:
+        def __init__(self, _):
+            pass
+
+        def reply_message(self, req):
+            captured["messages"] = req.messages
+
+            class _Resp:
+                sent_messages = []
+
+            return _Resp()
+
+    class _FakeApiClient:
+        def __init__(self, _cfg):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(main, "ApiClient", _FakeApiClient)
+    monkeypatch.setattr(main, "MessagingApi", _FakeMessagingApi)
+    monkeypatch.setattr(main, "_get_line_config", lambda: None)
+
+    main._reply("fake_token", "primary reply", group_id="G1")
+
+    assert [getattr(message, "text", "") for message in captured["messages"]] == ["primary reply"]
+    assert released == [(53, "claim-53")]

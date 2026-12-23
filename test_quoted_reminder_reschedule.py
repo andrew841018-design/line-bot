@@ -493,6 +493,27 @@ def test_acceptance_1_bound_push_time_only(replies, fixed_now):
     assert kwargs["primary_reminder_ref"] == {"reminder_id": rid}
 
 
+def test_family_words_in_the_receipt_do_not_block_the_change(replies, fixed_now):
+    """事後審查 BP3（2026-12-23）：改期回條的預檢和 `_reply` 一樣把回條當家人文字（reply_receipt）。
+
+    以前預檢用模型規則：「最新資料」＋數字＋沒有來源 → 回「無法完整顯示確認」，提醒沒改。"""
+    import output_validator
+
+    action = "帶最新資料 3 份去辦事處"  # privacy-safe-fixture（合成例句）
+    rid = _seed(action, "2099-10-01 12:00")
+    _archive_bot("push-f1", f"⏰ 提醒（4 天後）\n2099-10-01 12:00 {action}", reminder_id=rid)
+    main._handle_text_message(_event("時間：早上 9 點", quoted="push-f1"), "G1")
+
+    assert _row(rid)["remind_at"] == _ts("2099-10-01 09:00")
+    assert len(replies) == 1
+    text, kwargs = replies[0]
+    assert text.startswith("已更新提醒（2099-10-01 12:00 → 2099-10-01 09:00）")
+    assert f"事項：{action}" in text
+    assert kwargs["primary_reminder_ref"] == {"reminder_id": rid}
+    # 前提：同一段字當模型回覆檢查會被擋（不然這個測試測不到東西）
+    assert not output_validator.validate_outbound_text(str(text)).ok
+
+
 def test_acceptance_2_unbound_confirmation_date_only(replies, fixed_now):
     rid = _seed("繳管理費", "2099-10-01 12:00")
     _archive_bot(

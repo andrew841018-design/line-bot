@@ -201,6 +201,123 @@ def _literals(value: ast.AST) -> list[str]:
     return []
 
 
+# ── 事後審查 BP21（2026-12-23）：來源只能是字面值，或原樣往下傳的參數 ───────────────────────────────
+# 上下兩個掃描只認字面值。寫成常數（source=FEATURE_NAME）、屬性（source=config.SOURCE）或函式呼叫，掃描就看不到
+# 實際送進去的來源，家人豁免可以從這裡繞過白名單。只准原樣往下傳自己的參數 source／validation_source（真正的
+# 來源寫在呼叫端，呼叫端照樣被掃），或原樣往下傳自己的 **kwargs；其他寫法讓測試失敗。
+
+_PASS_THROUGH_PARAMETERS = {"source", "validation_source"}
+_SCANNED_CALLS = _CHECK_CALLS | {"validate_outbound_text", "is_family_text_source"}
+
+
+def _parameters(function) -> set[str]:
+    if function is None:
+        return set()
+    arguments = function.args
+    return {argument.arg for argument in arguments.posonlyargs + arguments.args + arguments.kwonlyargs}
+
+
+def _unreviewable(value: ast.AST, function) -> list[str]:
+    """看不出實際值的來源寫法；空 list＝看得出來。``function`` 是包住這個呼叫的最內層函式（模組層是 None）。"""
+    if isinstance(value, ast.Constant) and isinstance(value.value, str):
+        return []
+    if isinstance(value, ast.IfExp):
+        return _unreviewable(value.body, function) + _unreviewable(value.orelse, function)
+    if isinstance(value, ast.JoinedStr):
+        prefix = ""
+        if value.values and isinstance(value.values[0], ast.Constant):
+            prefix = str(value.values[0].value)
+        # f-string 只認開頭的字面值；開頭可能拼成家人來源的，就看不出實際值
+        could_be_family = any(family.startswith(prefix) for family in output_validator.FAMILY_TEXT_SOURCES)
+        if prefix and not could_be_family:
+            return []
+        return [ast.unparse(value)]
+    if isinstance(value, ast.Name):
+        if value.id in _PASS_THROUGH_PARAMETERS and value.id in _parameters(function):
+            return []
+    return [ast.unparse(value)]
+
+
+def _unreviewable_sources(tree: ast.AST, file_name: str) -> list[str]:
+    """``tree`` 裡每個送出檢查呼叫，來源寫法看不出實際值的，回「檔名:行號 寫法」。"""
+    found: list[str] = []
+
+    def visit(node: ast.AST, function) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.Call) and _call_name(child) in _SCANNED_CALLS:
+                for keyword in child.keywords:
+                    if keyword.arg in _SOURCE_KEYWORDS:
+                        problems = _unreviewable(keyword.value, function)
+                    elif keyword.arg is None:
+                        own_kwargs = function.args.kwarg if function is not None else None
+                        passed_on = (
+                            isinstance(keyword.value, ast.Name)
+                            and own_kwargs is not None
+                            and keyword.value.id == own_kwargs.arg
+                        )
+                        problems = [] if passed_on else [ast.unparse(keyword.value)]
+                    else:
+                        continue
+                    found.extend(f"{file_name}:{child.lineno} {problem}" for problem in problems)
+                if _call_name(child) == "is_family_text_source":
+                    for argument in child.args:
+                        for problem in _unreviewable(argument, function):
+                            found.append(f"{file_name}:{child.lineno} {problem}")
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                visit(child, child)
+            else:
+                visit(child, function)
+
+    visit(tree, None)
+    return found
+
+
+def test_every_source_is_a_literal_or_a_passed_on_parameter():
+    problems: list[str] = []
+    for path in sorted(ROOT.glob("*.py")) + sorted((ROOT / "jobs").glob("*.py")):
+        if path.name.startswith("test_") or path.name == "conftest.py":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        problems.extend(_unreviewable_sources(tree, path.name))
+    assert problems == [], "a source the whitelist scan cannot read"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'FEATURE = "event_reminder"\ndef f(t):\n    validate_push_text(t, source=FEATURE)\n',
+        "def f(t):\n    push_messages('C', [], validation_source=config.SOURCE)\n",
+        "def f(t, source):\n    push_messages('C', [], validation_source=pick(source))\n",
+        "def f(t, kind):\n    validate_push_text(t, source=kind)\n",
+        "def f(t):\n    validate_push_text(t, source=f'event_{t}')\n",
+        "def f(t):\n    push_messages('C', [], **{'validation_source': 'event_reminder'})\n",
+        "def f(t, source):\n    def g():\n        validate_push_text(t, source=source)\n    return g\n",
+        "validate_push_text('x', source=NAME)\n",
+        "def f(t):\n    is_family_text_source(SOURCE)\n",
+        "def f(t, source):\n    validate_push_text(t, source='todo' if t else other)\n",
+    ],
+    ids=["constant", "attribute", "call", "other-parameter", "f-string", "kwargs-dict", "closure", "module", "is-family", "if-arm"],
+)
+def test_a_source_the_scan_cannot_read_fails_the_test(code):
+    assert _unreviewable_sources(ast.parse(code), "synthetic.py") != []
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "def f(t):\n    validate_push_text(t, source='todo')\n",
+        "def f(t, source='push'):\n    validate_push_text(t, source=source)\n",
+        "def f(t, *, validation_source='push_messages'):\n    push_messages('C', [], validation_source=validation_source)\n",
+        "def f(t, **kwargs):\n    push_messages('C', [], **kwargs)\n",
+        "def f(t, receipt, source):\n    validate_push_text(t, source='reply_receipt' if receipt else source)\n",
+        "def f(t, kind):\n    validate_push_text(t, source=f'parent_health.{kind}')\n",
+    ],
+    ids=["literal", "parameter", "kw-only-parameter", "kwargs", "if-arms", "f-string-prefix"],
+)
+def test_a_literal_or_a_passed_on_parameter_is_readable(code):
+    assert _unreviewable_sources(ast.parse(code), "synthetic.py") == []
+
+
 def test_every_outbound_source_is_classified():
     values = _source_values()
     assert values, "found no sources; the scan is broken"
@@ -223,7 +340,8 @@ def test_the_family_sources_are_exactly_the_reviewed_set():
 FAMILY_GRANTS = {
     # (檔案, 函式, 家人來源或 "family_text=")
     ("anniversary.py", "_push", "anniversary"),
-    ("event_reminder.py", "_post_result", "event_reminder"),
+    # 事後審查 BP6（2026-12-23）：只有行事曆提醒的送出傳家人來源；`_post_result` 等共用送出預設照模型文字
+    ("event_reminder.py", "_send_reminder_message_spec", "event_reminder"),
     ("event_reminder.py", "build_reminder_message_spec", "event_reminder"),
     ("event_reminder.py", "build_reminder_message_spec", "family_text="),
     ("event_reminder.py", "sdk_message_from_spec", "event_reminder_sdk"),
@@ -232,6 +350,9 @@ FAMILY_GRANTS = {
     ("main.py", "_prepare_outbound_text", "family_text="),
     ("main.py", "_append_bot_turn", "reply_receipt"),
     ("main.py", "_reply", "reply_receipt"),
+    # 事後審查 BP3（2026-12-23）：改期回條的預檢，和 `_reply` 對回條用同一個來源
+    ("main.py", "_reschedule_receipt_displayable", "reply_receipt"),
+    ("main.py", "_reschedule_receipt_displayable", "family_text="),
     ("main.py", "_handle_calendar_query", "calendar_query"),
     ("main.py", "_handle_calendar_query", "calendar_query_mentions"),
     ("main.py", "_reply", "reminder_confirmation_mentions"),
@@ -240,6 +361,15 @@ FAMILY_GRANTS = {
     ("reminder_push.py", "_push_to_group", "reminder_push"),
     ("todo.py", "_push", "todo"),
 }
+
+
+def _source_defaults(function) -> list[ast.AST]:
+    """參數 source／validation_source 的預設值。"""
+    arguments = function.args
+    positional = arguments.posonlyargs + arguments.args
+    pairs = list(zip(positional[len(positional) - len(arguments.defaults):], arguments.defaults))
+    pairs += [(argument, default) for argument, default in zip(arguments.kwonlyargs, arguments.kw_defaults)]
+    return [default for argument, default in pairs if default is not None and argument.arg in _SOURCE_KEYWORDS]
 
 
 def _family_grants() -> set[tuple[str, str, str]]:
@@ -252,6 +382,11 @@ def _family_grants() -> set[tuple[str, str, str]]:
         for function in ast.walk(tree):
             if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
+            # 參數預設成家人來源，不帶來源的呼叫就拿到豁免：預設值也算這個函式給的（事後審查 BP21）
+            for default in _source_defaults(function):
+                for literal in _literals(default):
+                    if literal in family:
+                        grants.add((path.name, function.name, literal))
             for node in ast.walk(function):
                 if not isinstance(node, ast.Call):
                     continue
@@ -380,3 +515,101 @@ def test_calendar_reminder_keeps_its_mention(monkeypatch, tmp_path):
     spec = event_reminder.build_reminder_message_spec(event, 1)
     assert spec["kind"] == "textV2"
     assert "回診帶完整資料" in spec["text"]
+
+
+# ── 事後審查 BP6（2026-12-23）：家人豁免只給行事曆提醒的送出函式，不給 event_reminder 的共用送出 ─────────────
+
+
+def test_food_push_is_checked_as_model_text(monkeypatch, fake_token):
+    """food_push 借 event_reminder._push 送，字是庫存與食譜組的（不是家人建立的行程），不拿家人豁免。"""
+    import event_reminder
+    import food_push
+
+    text = "🛒 別忘了補貨：最新官方統計 3 包"  # privacy-safe-fixture（合成例句）
+    assert not output_validator.validate_outbound_text(text).ok  # 前提：一般規則會擋
+    session = _Session()
+    monkeypatch.setattr(event_reminder, "GROUP_ID", "Cgroupsynthetic")
+    monkeypatch.setattr(food_push, "GROUP_ID", "Cgroupsynthetic")
+    monkeypatch.setattr(event_reminder, "_get_token", lambda: "synthetic-token")
+    monkeypatch.setattr(event_reminder, "_session", session)
+    monkeypatch.setattr(food_push, "build_message", lambda: text)
+
+    food_push.main()
+
+    assert session.bodies == []
+
+
+def test_a_calendar_reminder_with_family_words_still_goes_out(monkeypatch, fake_token):
+    """BP6 把共用送出的預設改成模型來源；行事曆提醒走真的送出前檢查，含「完整資料」照樣送得出去。"""
+    import event_reminder
+
+    text = "明天 09:00 回診帶完整資料"  # privacy-safe-fixture（合成例句）
+    assert not output_validator.validate_outbound_text(text).ok  # 前提：當模型文字會被擋
+    session = _Session()
+    monkeypatch.setattr(event_reminder, "GROUP_ID", "Cgroupsynthetic")
+    monkeypatch.setattr(event_reminder, "_get_token", lambda: "synthetic-token")
+    monkeypatch.setattr(event_reminder, "_session", session)
+
+    assert event_reminder._send_reminder_message_spec({"kind": "text", "text": text}) == event_reminder.POST_OK
+
+    assert [message["text"] for body in session.bodies for message in body["messages"]] == [text]
+
+
+def test_only_the_calendar_reminder_sender_passes_the_family_source(monkeypatch):
+    import event_reminder
+
+    sources: list = []
+
+    def recorder(_to, _messages, **kwargs):
+        sources.append(kwargs.get("validation_source"))
+        return True
+
+    monkeypatch.setattr(event_reminder, "push_messages", recorder)
+    monkeypatch.setattr(event_reminder, "GROUP_ID", "Cgroupsynthetic")
+    monkeypatch.setattr(event_reminder, "_get_token", lambda: "synthetic-token")
+    text = FAMILY_SENTENCES[0]
+    for spec in (
+        {"kind": "text", "text": text},
+        {"kind": "mention", "text": "{p1} " + text, "placeholder": "p1", "user_id": "U_SYNTH_A"},
+        {"kind": "textV2", "message": {"type": "textV2", "text": text}},
+    ):
+        assert event_reminder._send_reminder_message_spec(spec) == event_reminder.POST_OK
+    assert sources == ["event_reminder"] * 3
+
+    sources.clear()
+    assert event_reminder._push(text)
+    assert event_reminder._post([{"type": "text", "text": text}])
+    assert event_reminder._push_mention("{p1} " + text, "p1", "U_SYNTH_A")
+    assert sources == ["push_messages"] * 3
+
+
+# ── 事後審查 BP17（2026-12-23）：B1 主路徑的行為測試 ──────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("user_id", ["", "U_SYNTH_A"], ids=["no-targets", "targets"])
+def test_a_natural_reminder_with_family_words_is_built_as_written(user_id):
+    import reminder_push
+
+    action = FAMILY_SENTENCES[0]
+    row = {"action": action, "remind_at": 1_800_000_000, "user_id": user_id, "mention_aliases": []}
+
+    text, message = reminder_push._build_push_text_and_message(row, "1d", now=1_799_900_000)
+
+    assert message is not None
+    assert action in text
+    assert BLOCKED_SAFE_TEXT_MARK not in text
+
+
+@pytest.mark.parametrize("module_name", ["todo", "anniversary"])
+def test_todo_and_anniversary_pushes_name_their_family_source(monkeypatch, module_name):
+    import importlib
+
+    module = importlib.import_module(module_name)
+    monkeypatch.setattr(module, "_get_token", lambda: "synthetic-token")
+    text = FAMILY_SENTENCES[1]
+
+    assert module._push("Cgroupsynthetic", text, retry_key="synthetic-retry-key")
+
+    last = line_push_client.push_messages.calls[-1]  # conftest 的推播替身（沒帶 session 時只記錄）
+    assert last["validation_source"] == module_name
+    assert last["messages"][0]["text"] == text

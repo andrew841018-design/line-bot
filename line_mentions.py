@@ -54,6 +54,11 @@ class AllowsMemberMention(str):
     `str`, so losing this mark on the way to LINE only makes a message quiet.  Wrap the line a
     receipt formatter builds, after its last change to the words: never a sending helper, never a
     model's reply.
+
+    這個標記也是信任邊界（2026-12-22 計畫 B；2026-12-23 事後審查 BP22 補記）：`main._reply` 對帶這個標記的字，
+    送出前檢查改用來源 "reply_receipt"，它在 output_validator.FAMILY_TEXT_SOURCES 裡，所以「過期年份」「內部
+    來源」「未查證現況資料」三條規則不套用（回條讀回家人自己寫的事項）。一樣只能包程式自己組的回條，包到模型
+    的回覆就等於讓模型的字跳過這三條檢查。
     """
 
 

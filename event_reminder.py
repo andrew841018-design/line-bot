@@ -116,10 +116,16 @@ def _post_result(
     messages: list,
     retry_key: str | None = None,
     reminder_refs: list[dict | None] | None = None,
+    *,
+    validation_source: str = "push_messages",
 ) -> str:
     """共用底層推播：組好的 messages list → LINE push API。
     token / GROUP_ID 缺失或非 200/409 回分類結果；失敗 log 先遮蔽 LINE id 再截斷。
-    （_push / _push_mention 共用，遮蔽邏輯只寫一處 — GP2 DRY review）"""
+    （_push / _push_mention 共用，遮蔽邏輯只寫一處 — GP2 DRY review）
+
+    ``validation_source``：push_messages 第二層送出前檢查用的來源。預設照模型文字檢查；只有行事曆提醒
+    （`_send_reminder_message_spec`，家人建立的行程）傳 "event_reminder"。別的模組借 `_push` 送的字（例如
+    food_push 的庫存與食譜）不拿家人豁免（2026-12-23，事後審查 BP6）。"""
     token = _get_token()
     if not token or not GROUP_ID:
         logger.error("missing TOKEN or GROUP_ID; skip push")
@@ -135,8 +141,7 @@ def _post_result(
             ok_statuses=(200, 409),
             fallback_token=token,
             sent_message_ids=sent_message_ids,
-            # 2026-12-22：行事曆提醒是家人建立的行程，第二層檢查也當家人文字（見 output_validator.FAMILY_TEXT_SOURCES）
-            validation_source="event_reminder",
+            validation_source=validation_source,
         )
         try:
             import memory
@@ -199,11 +204,14 @@ def _push_result(
     text: str,
     retry_key: str | None = None,
     reminder_ref: dict | None = None,
+    *,
+    validation_source: str = "push_messages",
 ) -> str:
     return _post_result(
         [{"type": "text", "text": text}],
         retry_key=retry_key,
         reminder_refs=[reminder_ref],
+        validation_source=validation_source,
     )
 
 
@@ -217,6 +225,8 @@ def _push_mention_result(
     user_id: str,
     retry_key: str | None = None,
     reminder_ref: dict | None = None,
+    *,
+    validation_source: str = "push_messages",
 ) -> str:
     """textV2 + substitution 真 @mention 推播（會跳通知給被標記者）。
     text_template 內用半形 {placeholder} 當佔位符；勿放其他非佔位符的半形 {}
@@ -236,6 +246,7 @@ def _push_mention_result(
         ],
         retry_key=retry_key,
         reminder_refs=[reminder_ref],
+        validation_source=validation_source,
     )
 
 
@@ -438,11 +449,15 @@ def _send_reminder_message_spec(
         "source_kind": str(spec.get("source_kind") or ""),
         "source_ref": str(spec.get("source_ref") or ""),
     }
+    # 行事曆提醒是家人建立的行程：下面 5 個送出都傳 validation_source="event_reminder"，第二層送出前檢查也當
+    # 家人文字（output_validator.FAMILY_TEXT_SOURCES）。只在這裡傳，`_post_result` 等共用送出預設照模型文字
+    # 檢查（2026-12-23，事後審查 BP6）。寫成字面值，test_family_text_outbound.py 的白名單掃得到。
     if spec.get("kind") == "textV2":
         result = _post_result(
             [spec["message"]],
             retry_key=retry_key,
             reminder_refs=[reminder_ref],
+            validation_source="event_reminder",
         )
         fallback_text = spec.get("fallback_text")
         if result == POST_REJECT and fallback_text:
@@ -450,6 +465,7 @@ def _send_reminder_message_spec(
                 fallback_text,
                 retry_key=fallback_retry_key,
                 reminder_ref=reminder_ref,
+                validation_source="event_reminder",
             )
         return result
     if spec.get("kind") == "mention":
@@ -459,6 +475,7 @@ def _send_reminder_message_spec(
             spec["user_id"],
             retry_key=retry_key,
             reminder_ref=reminder_ref,
+            validation_source="event_reminder",
         )
         if result == POST_OK:
             return result
@@ -468,12 +485,14 @@ def _send_reminder_message_spec(
                 fallback_text,
                 retry_key=fallback_retry_key,
                 reminder_ref=reminder_ref,
+                validation_source="event_reminder",
             )
         return result
     return _push_result(
         spec["text"],
         retry_key=retry_key,
         reminder_ref=reminder_ref,
+        validation_source="event_reminder",
     )
 
 

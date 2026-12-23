@@ -387,6 +387,51 @@ def _clause_bounds(text: str, start: int, end: int) -> tuple[int, int]:
     return clause_start, clause_end
 
 
+# 事後審查 BP2（2026-12-23）：否定成立後，命中詞到子句尾只能剩「並列詞＋並列的命中詞」（「沒有附官方資料或
+# 最新統計」）。還有別的字就不算單純說沒有：「我沒看到官方統計有變，仍是 3 萬人」否定的是「變了沒」，整句其實
+# 在說官方統計是 3 萬人；句尾「嗎／呢」的反問（「你是說沒有查到官方統計嗎」）也在這裡被排除。
+_COORDINATED_HITS_ONLY_RE = re.compile(
+    r"^(?:\s*(?:或是|或者|或|和|與|及|、)\s*(?:" + _HIGH_RISK_CURRENT_DATA_RE.pattern + r"))*\s*$"
+)
+# 轉折詞開頭的子句（「…，但目前大約有 3 萬人」）：和否定的那個子句相鄰、又含數字時，數字是在說現況，不算單純說沒有。
+# 只收這幾個詞（「只說」不是轉折）。
+_CONTRAST_OPENER_RE = re.compile(r"^\s*(?:但是|但|不過|可是|然而|只是)")
+
+
+def _clause_after(text: str, clause_end: int) -> str:
+    """The clause right after the boundary at text[clause_end] ("" at the end of the text)."""
+    if clause_end >= len(text):
+        return ""
+    next_start, next_end = _clause_bounds(text, clause_end + 1, clause_end + 1)
+    return text[next_start:next_end]
+
+
+def _clause_before(text: str, clause_start: int) -> str:
+    """The clause right before the boundary at text[clause_start - 1] ("" at the start of the text)."""
+    if clause_start <= 0:
+        return ""
+    previous_start, previous_end = _clause_bounds(text, clause_start - 1, clause_start - 1)
+    return text[previous_start:previous_end]
+
+
+def _only_says_there_is_none(folded: str, hit: re.Match, clause_start: int, clause_end: int) -> bool:
+    """A negated hit (「沒有查到官方統計」) that is really just saying there is none (事後審查 BP2)."""
+    if not _COORDINATED_HITS_ONLY_RE.match(folded[hit.end():clause_end]):
+        return False  # 同一子句在命中詞後面還有述語或數字主張
+    if folded[clause_end:clause_end + 1] in _QUESTION_END:
+        return False  # 「沒有查到官方統計？」是反問，不是說沒有
+    if _NUMERIC_FACT_RE.search(folded[clause_start:hit.start()]):
+        return False  # 同一子句、命中詞前面已經有數字主張
+    clause = folded[clause_start:clause_end]
+    previous_clause = _clause_before(folded, clause_start)
+    if _CONTRAST_OPENER_RE.match(clause) and _NUMERIC_FACT_RE.search(previous_clause):
+        return False  # 「目前大約 3 萬人申請，但我沒有查到最新官方統計」
+    next_clause = _clause_after(folded, clause_end)
+    if _CONTRAST_OPENER_RE.match(next_clause) and _NUMERIC_FACT_RE.search(next_clause):
+        return False  # 「我沒有查到最新官方統計，但目前大約有 3 萬人申請」
+    return True
+
+
 def _claims_current_or_official_data(folded: str) -> bool:
     """True when at least one 「最新資料／官方統計…」 in the text is not just saying there is none."""
     previous_negated_end: int | None = None
@@ -404,11 +449,7 @@ def _claims_current_or_official_data(folded: str) -> bool:
             between = folded[previous_negated_end:hit.start()].strip()
             negated = bool(_COORDINATOR_RE.match(between))
         if negated:
-            rest_of_clause = folded[hit.end():clause_end]
-            if _NUMERIC_FACT_RE.search(rest_of_clause):
-                negated = False
-            elif folded[clause_end:clause_end + 1] in _QUESTION_END:
-                negated = False  # 「沒有查到官方統計？」是反問，不是說沒有
+            negated = _only_says_there_is_none(folded, hit, clause_start, clause_end)
         if not negated:
             return True
         previous_negated_end = hit.end()
@@ -494,6 +535,10 @@ def validate_outbound_text(
     ``family_text``: the text is something the family wrote, put together by a template (see
     FAMILY_TEXT_SOURCES).  The stale-year, internal-source and unverified-current-data rules are model
     claims checks and do not apply to it; every other rule does.
+
+    回傳的 ``text`` 只有兩種：通過時是原文，擋下時是空字（2026-12-22 起固定句都改成 ""；2026-12-23 事後審查
+    BP14 補記）。呼叫端「擋下後被改了字」的分支（例如 `safe_text != text` 降級成純文字）現在只剩空字這一種
+    情況，留著無害；不要再讓擋下時回一段替代文字，那些地方會把它當成可以送的字。
     """
     original = text or ""
     if not original.strip():

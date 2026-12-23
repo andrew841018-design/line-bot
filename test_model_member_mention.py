@@ -876,6 +876,8 @@ def _member_sites(root: Path) -> dict:
 # a receipt reads back (a stored 事項 or title) ping whom they @: TODO for the reminder-path stage 2b.  Whoever
 # lands later adds the lines of 「提到人就真 @」 (`user_mention_targets`, `push_text_with_mentions`,
 # `try_push_text_with_mentions`).
+# 改這張表＝改信任邊界，要送審（2026-12-23，事後審查 BP22）：帶 AllowsMemberMention 的字除了可以 @ 人，送出前
+# 檢查也當家人文字（來源 "reply_receipt"，三條規則不套用），見 line_mentions.AllowsMemberMention 的說明。
 MAY_PING_A_MEMBER = {
     # reminder_extract_claude (2026-11-14): a guard that refuses a model's action naming members the
     # message does not name; it only reads names, and never marks or sends anything.

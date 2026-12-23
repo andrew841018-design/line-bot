@@ -108,6 +108,8 @@ def harness(monkeypatch):
 
     monkeypatch.setattr(main, "_reply", fake_reply)
     monkeypatch.setattr(main.memory, "mark_inbound_events_completed_no_reply", fake_close)
+    # 2026-12-23（事後審查 BP1）：補結案只結還在處理中的列，走的是 active 版
+    monkeypatch.setattr(main.memory, "mark_active_inbound_events_completed_no_reply", fake_close)
     monkeypatch.setattr(main.memory, "get_context", lambda *_a, **_k: [])
     monkeypatch.setattr(main.memory, "top_facts", lambda *_a, **_k: [])
     monkeypatch.setattr(main.memory, "append_turn", lambda *_a, **_k: None)
@@ -180,6 +182,59 @@ def test_scanned_pdf_minute_429_closes_without_image_analysis(harness):
     assert calls["closed"] == [(GROUP, ["MSGPDF0001"])]
 
 
+def _free_tier_requests_per_minute_429(quota_id="GenerateRequestsPerMinutePerProjectPerModel-FreeTier"):
+    """免費層「每分鐘請求數」的 429：訊息含 free_tier_requests、quotaId 是 PerMinute、沒有 PerDay（事後審查 BP9）。"""
+    from google.genai import errors
+
+    return errors.ClientError(
+        429,
+        {
+            "error": {
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "message": (
+                    "Quota exceeded for metric: generativelanguage.googleapis.com/"
+                    "generate_content_free_tier_requests, limit: 10, model: gemini-2.5-flash"
+                ),
+                "details": [{"quotaId": quota_id}],
+            }
+        },
+    )
+
+
+def test_a_free_tier_requests_per_minute_429_goes_to_claude_not_the_daily_gate(harness):
+    """事後審查 BP9（2026-12-23）：這種 429 被 `_is_quota_error` 當成日額度（因為含 free_tier_requests），以前
+    PDF 走不到 Claude，還把整天的閘門打開。原生 PDF 那段先看「沒有 PerDay 而且是 429」→ 走 Claude。"""
+    main = harness.main
+    error = _free_tier_requests_per_minute_429()
+    assert main._is_quota_error(error) is True  # 前提：這就是會被誤判成日額度的那一種
+    gate_opened: list = []
+    harness.monkeypatch.setattr(main, "_mark_quota_exhausted", lambda *_a, **_k: gate_opened.append(1))
+    harness.calls["claude_answer"] = "這份季報的重點：總共 3 項。"
+
+    _drive_pdf(harness, _pdf_bytes("Synthetic quarterly report: total 3 items"), error)
+
+    calls = harness.calls
+    assert len(calls["claude"]) == 1
+    assert calls["reply"] == ["這份季報的重點：總共 3 項。"]
+    assert calls["gemini_again"] == 0
+    assert gate_opened == []
+
+
+def test_a_free_tier_requests_per_day_429_still_opens_the_daily_gate(harness):
+    """BP9 反方向：同樣的錯誤、quotaId 換成 PerDay 時照舊打開日額度閘門、不叫 Claude（也證明 str(e) 讀得到 quotaId）。"""
+    main = harness.main
+    error = _free_tier_requests_per_minute_429("GenerateRequestsPerDayPerProjectPerModel-FreeTier")
+    assert "PerDay" in str(error)
+    gate_opened: list = []
+    harness.monkeypatch.setattr(main, "_mark_quota_exhausted", lambda *_a, **_k: gate_opened.append(1))
+
+    _drive_pdf(harness, _pdf_bytes("Synthetic quarterly report: total 3 items"), error)
+
+    assert gate_opened == [1]
+    assert harness.calls["claude"] == []
+
+
 # ── 日額度路徑不變（特徵測試：改動前就會過） ─────────────────────────────────────────────
 
 
@@ -201,7 +256,8 @@ def test_daily_quota_known_up_front_keeps_the_local_pdf_path(harness):
         prompts.append(prompt)
         return "本機看過：總共 3 項。"
 
-    harness.monkeypatch.setattr(main, "_download_content", lambda _mid: _pdf_bytes("Synthetic quarterly report: total 3 items"))
+    data = _pdf_bytes("Synthetic quarterly report: total 3 items")
+    harness.monkeypatch.setattr(main, "_download_content", lambda _mid: data)
     harness.monkeypatch.setattr(main, "_quota_exhausted", lambda: True)
     harness.monkeypatch.setattr(main, "_llm_chat", local_chain)
     main._handle_file_message(_event("MSGPDF0002"), GROUP)
@@ -210,6 +266,9 @@ def test_daily_quota_known_up_front_keeps_the_local_pdf_path(harness):
     assert "--- PDF 內容開始 ---" in prompts[0]
     assert "Synthetic quarterly report" in prompts[0]
     assert "[檔名：synthetic.pdf]" in prompts[0]
+    # 事後審查 BP19（2026-12-23）：日額度路徑照計畫不動，提示和 Claude 路徑的 `_pdf_text_prompt` 是兩份；
+    # 這裡釘住兩份逐字相同，日後只改一邊就會失敗。
+    assert prompts[0] == main._pdf_text_prompt(data, "synthetic.pdf")[0]
     assert harness.calls["reply"] == ["本機看過：總共 3 項。"]
     assert harness.calls["claude"] == []
 

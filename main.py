@@ -677,6 +677,7 @@ def _mark_inbound_reply_completed_no_reply(
     *,
     group_id: str | None = None,
     message_ids: list[str] | tuple[str, ...] | None = None,
+    active_only: bool = False,
 ) -> bool:
     """Durably finish an intentionally silent single/burst inbound event.
 
@@ -684,6 +685,9 @@ def _mark_inbound_reply_completed_no_reply(
     registry supplies the batch.  The registry entry is removed only after all
     expected rows were durably marked, and only if it was not concurrently
     rebound to a different inbound batch.
+
+    ``active_only``（2026-12-23，事後審查 BP1）：只結還在處理中（processing／media_processing）的列，
+    reply_sending（回覆可能已送達、圍欄要留著）、replied 照原樣。給 `_reply` 之後才補結案的呼叫端用。
     """
     registered = None
     if reply_token:
@@ -704,9 +708,14 @@ def _mark_inbound_reply_completed_no_reply(
         return False
 
     try:
-        marked = memory.mark_inbound_events_completed_no_reply(
-            resolved_group, list(resolved_ids)
-        )
+        if active_only:
+            marked = memory.mark_active_inbound_events_completed_no_reply(
+                resolved_group, list(resolved_ids)
+            )
+        else:
+            marked = memory.mark_inbound_events_completed_no_reply(
+                resolved_group, list(resolved_ids)
+            )
     except Exception as exc:
         # The memory layer already retried a transient open failure once.
         logger.error(
@@ -2079,6 +2088,8 @@ def _llm_chat(
         claude_reply = None
     # "" = Claude answered and had nothing new to add; asking Gemini again
     # would only produce the agree-and-restate reply the policy forbids.
+    # 這段 Claude 分支在 `_claude_only_chat`（PDF 分鐘級 429 走 Claude 用）有一份複本；這裡加守門或改處理方式時，
+    # 那邊要一起改（2026-12-23，事後審查 BP20）。
     if claude_reply is not None:
         # TODO(2026-11-06 deferred, review gp4 I3): Gemini choosing silence is not marked yet, so
         # an audio message it stays silent on is left open.
@@ -7891,7 +7902,11 @@ def _reschedule_receipt_displayable(receipt: str) -> bool:
         return False
     if _strip_user_visible_mode_labels(_md_to_line(receipt)) != receipt:
         return False
-    result = output_validator.validate_outbound_text(receipt)
+    # 2026-12-23（事後審查 BP3）：呼叫端傳進來的都是回條（AllowsMemberMention），`_reply` 照家人文字
+    # （reply_receipt）檢查它；這裡用同一個來源，含「最新資料」的家人提醒才改得了期。
+    result = output_validator.validate_outbound_text(
+        receipt, family_text=output_validator.is_family_text_source("reply_receipt")
+    )
     return bool(result.ok) and result.text == receipt
 
 
@@ -15856,7 +15871,8 @@ def _handle_media_via_quote(
     )
     _append_bot_turn(group_id, reply_text)
     _maybe_extract_facts(group_id)
-    _reply(event.reply_token, reply_text, group_id=group_id)
+    # 被送出前檢查擋下、token 已不在登記表時也要結案（2026-12-23，事後審查 BP11）
+    _reply_or_close_if_blocked(event, group_id, reply_text, reason="quoted media reply blocked")
 
 
 def _build_quoted_block(message: TextMessageContent, group_id: str) -> str | None:
@@ -15991,19 +16007,22 @@ def _extract_office_text(data: bytes, file_name: str) -> str | None:
 def _complete_inbound_without_reply(event, group_id: str, *, reason: str) -> bool:
     """沒有字可回時把這則（或同一批）結案，不讓它停在 processing（2026-12-22）。
 
-    reply token 有登記時用登記表（同一批多則一起結）；沒有登記才用這則訊息的 id。"""
+    reply token 有登記時用登記表（同一批多則一起結）；沒有登記才用這則訊息的 id。兩支都只結還在處理中
+    （processing／media_processing）的列（2026-12-23，事後審查 BP1）：`_reply` 之後才呼叫時，那則可能已經
+    領了圍欄（reply_sending：搭車的提醒送出去了、LINE 回得含糊），蓋成 completed_no_reply 會讓同一則晚到的
+    重跑沒有東西擋。結案成功後才從登記表拿掉 token（`_mark_inbound_reply_completed_no_reply`）。"""
     reply_token = getattr(event, "reply_token", None)
     registered = False
     if reply_token:
         with _inbound_reply_lock:
             registered = str(reply_token) in _inbound_reply_by_token
     if registered:
-        completed = _mark_inbound_reply_completed_no_reply(reply_token)
+        completed = _mark_inbound_reply_completed_no_reply(reply_token, active_only=True)
     else:
         message_id = str(getattr(getattr(event, "message", None), "id", "") or "")
         message_ids = [message_id] if message_id else None
         completed = _mark_inbound_reply_completed_no_reply(
-            reply_token, group_id=group_id, message_ids=message_ids
+            reply_token, group_id=group_id, message_ids=message_ids, active_only=True
         )
     if completed:
         logger.info("%s; completed without LINE reply", reason)
@@ -16012,20 +16031,33 @@ def _complete_inbound_without_reply(event, group_id: str, *, reason: str) -> boo
     return completed
 
 
+def _reply_or_close_if_blocked(event, group_id: str, text: str, *, reason: str) -> bool:
+    """送出一則回覆；主訊息被送出前檢查擋下、而 `_reply` 沒能結案時，用這則訊息的 id 結案（2026-12-23，
+    事後審查 BP11）。
+
+    `_reply` 擋下主訊息後只靠登記表結案；reply token 已不在登記表（處理超過 10 分鐘、期間有新訊息登記）時
+    結不了，事件就停在 processing。`_reply` 已經結案（``completed``）就不再結一次；有搭車訊息送出去時
+    （結果不明、圍欄留著）由 `_complete_inbound_without_reply` 只結還在處理中的列，不動圍欄。"""
+    delivery: dict = {}
+    sent = _reply(event.reply_token, text, group_id=group_id, primary_delivery=delivery)
+    if not sent and delivery.get("suppressed") and not delivery.get("completed"):
+        _complete_inbound_without_reply(event, group_id, reason=reason)
+    return sent
+
+
 def _reply_gemini_failure(event, group_id: str, exc: Exception, file_name: str | None = None) -> None:
-    """Gemini 失敗後：有要說的（例如日額度用完）就回；沒有就結案（2026-12-22）。
+    """Gemini 失敗後：家人一律看不到字；有到期提醒的話讓它們用掉這個 reply token，沒有就結案（2026-12-22）。
+
+    `_friendly_gemini_error` 回的每一句非空字（日額度句、API key、暫時斷線、「分析失敗:」）都在
+    `_OUTBOUND_SYSTEM_STATUS_MARKERS` 裡，`_reply` 一定擋下主訊息；還呼叫 `_reply` 是為了讓搭車的到期提醒
+    用掉 reply token（事後審查 BP22 改寫這段說明）。分鐘級 429、400 是空字，直接結案。
 
     以前直接 `_reply(token, _friendly_gemini_error(e))`：分鐘級 429、400 都是空字，`_reply("")` 不結案，
     事件就停在 processing。"""
     text = _friendly_gemini_error(exc, file_name)
     if text.strip():
-        delivery: dict = {}
-        if not _reply(event.reply_token, text, group_id=group_id, primary_delivery=delivery) and delivery.get(
-            "suppressed"
-        ):
-            # `_reply` 擋下系統狀態句（例如日額度句）後只靠登記表結案；token 沒登記（超過 10 分鐘等）時
-            # 再用這則訊息的 id 結一次（重複結案沒有副作用）。plan 第 1 輪 R4。
-            _complete_inbound_without_reply(event, group_id, reason="gemini failure text suppressed")
+        # token 沒登記（超過 10 分鐘等）時 `_reply` 結不了案，由 helper 用這則訊息的 id 補結。plan 第 1 輪 R4。
+        _reply_or_close_if_blocked(event, group_id, text, reason="gemini failure text suppressed")
         return
     _complete_inbound_without_reply(
         event, group_id, reason=f"gemini failure ({type(exc).__name__}) with nothing to say"
@@ -16036,8 +16068,13 @@ def _pdf_text_prompt(data: bytes, file_name: str) -> tuple[str | None, int, int]
     """pypdf 抽前 30 頁文字，組成給模型的提示；回 (提示, 總頁數, 抽到的字數)。
 
     抽不到字（掃描檔）回 (None, 總頁數, 0)；讀不懂的檔會丟例外，由呼叫端處理。給分鐘級 429 的 Claude 路徑
-    （2026-12-22）用；提示和日額度用完的本機路徑（_handle_file_message 裡 `_quota_exhausted()` 那段）逐字相同，
-    那段照計畫 B v2 不動，兩邊要一起改。prompt 把檔名放在最後，開頭明確指示，避免模型用空話開頭（規則 0）。"""
+    （2026-12-22）用。同一段提示另外寫了兩份、逐字相同，照計畫 B v2 不動，改提示時三處要一起改
+    （2026-12-23，事後審查 BP19）：
+    - 這裡；
+    - `_handle_file_message` 日額度用完的本機路徑（`_quota_exhausted()` 那段；
+      test_gemini_failure_closes_event.py 的 `test_daily_quota_known_up_front_keeps_the_local_pdf_path` 釘住兩份相同）；
+    - `_drain_pending_file` 的 PDF 那段。
+    prompt 把檔名放在最後，開頭明確指示，避免模型用空話開頭（規則 0）。"""
     from pypdf import PdfReader
     import io
 
@@ -16067,7 +16104,8 @@ def _claude_only_chat(user_input, context, facts, pnotes=None) -> str | None:
     """只試 Claude 一次，不退回 Gemini（2026-12-22，給剛被 Gemini 429 擋下的 PDF 用）。
 
     None＝Claude 沒有回（額度閘門關著、失敗、不支援）；""＝Claude 選擇不說。其餘照 `_llm_chat` 的
-    Claude 分支處理（同一道 `_guard_generated_reply`）。"""
+    Claude 分支處理（同一道 `_guard_generated_reply`）。這段是 `_llm_chat` Claude 分支的複本（2026-12-23，
+    事後審查 BP20：不抽共用函式）；那邊加新的守門或改處理方式時，這裡要一起改。"""
     reply_provenance.reset()
     try:
         from claude_client import chat as claude_chat
@@ -16122,7 +16160,7 @@ def _reply_pdf_via_claude(
     )
     _append_bot_turn(group_id, reply_text)
     _maybe_extract_facts(group_id)
-    _reply(event.reply_token, reply_text, group_id=group_id)
+    _reply_or_close_if_blocked(event, group_id, reply_text, reason="claude pdf reply blocked")
 
 
 def _handle_file_message(event: MessageEvent, group_id: str) -> None:
@@ -16302,14 +16340,17 @@ def _handle_file_message(event: MessageEvent, group_id: str) -> None:
             with _thinking_indicator(group_id):
                 reply_text = _llm_chat(parts, context, facts, pnotes)
         except Exception as e:
-            if _is_quota_error(e):
-                _mark_quota_exhausted()
-            elif mime_type == "application/pdf" and _is_gemini_rate_limited(e):
+            if mime_type == "application/pdf" and "PerDay" not in str(e) and _is_gemini_rate_limited(e):
                 # 2026-12-22（Andrew 選「文字 PDF 走 Claude」）：分鐘級 429 時文字 PDF 改送 Claude 一次、不再打
                 # 剛回 429 的 Gemini；掃描 PDF 或 Claude 沒回就不回、結案（不做圖片分析、不查網路）。
+                # 2026-12-23（事後審查 BP9）：放在 `_is_quota_error` 之前。免費層「每分鐘請求數」的 429 訊息含
+                # free_tier_requests，`_is_quota_error` 會把它當日額度（同 gemini_client GP2 A9 的 TODO），
+                # PDF 就走不到 Claude、還打開整天的閘門。只看 PerDay 判日額度，只改這一段，其他路徑照舊。
                 logger.warning("gemini chat (file-native) rate limited; trying Claude for the PDF text")
                 _reply_pdf_via_claude(event, group_id, msg, data, file_name, mime_type, context, facts, pnotes)
                 return
+            if _is_quota_error(e):
+                _mark_quota_exhausted()
             else:
                 logger.exception("gemini chat (file-native) failed: %s", e)
             _reply_gemini_failure(event, group_id, e, file_name)
@@ -16327,7 +16368,8 @@ def _handle_file_message(event: MessageEvent, group_id: str) -> None:
         )
         _append_bot_turn(group_id, reply_text)
         _maybe_extract_facts(group_id)
-        _reply(event.reply_token, reply_text, group_id=group_id)
+        # 被送出前檢查擋下、token 已不在登記表時也要結案（2026-12-23，事後審查 BP11）
+        _reply_or_close_if_blocked(event, group_id, reply_text, reason="native file reply blocked")
         return
 
     # ── Office 文件 → 抽文字再送 ──────────────────────────────────────────────
@@ -16380,7 +16422,8 @@ def _handle_file_message(event: MessageEvent, group_id: str) -> None:
     )
     _append_bot_turn(group_id, reply_text)
     _maybe_extract_facts(group_id)
-    _reply(event.reply_token, reply_text, group_id=group_id)
+    # 被送出前檢查擋下、token 已不在登記表時也要結案（2026-12-23，事後審查 BP11）
+    _reply_or_close_if_blocked(event, group_id, reply_text, reason="file reply blocked")
 
 
 _PT_TZ = ZoneInfo("America/Los_Angeles")
@@ -16604,7 +16647,13 @@ def _try_one_shot_reply(event: MessageEvent, group_id: str) -> bool:
     if not text:
         return False
     prepared_text = _prepare_outbound_text(text, source="one_shot_reply")
-    if _is_user_rejected_degraded_outbound(text) or _is_user_rejected_degraded_outbound(prepared_text):
+    rejected_degraded = _is_user_rejected_degraded_outbound(text) or _is_user_rejected_degraded_outbound(
+        prepared_text
+    )
+    # 2026-12-23（事後審查 BP12）：被送出前檢查擋成空字的一次性回覆永遠送不出去（空訊息 LINE 會 400 拒收），
+    # 留著的話之後每一則群組訊息都會再試一次，所以一樣清掉。
+    blocked_to_nothing = not prepared_text.strip()
+    if rejected_degraded or blocked_to_nothing:
         # Purge the banned payload independently of inbound bookkeeping.  A DB
         # failure must not turn a stale one-shot into a poison pill that
         # silently consumes every later group message.
@@ -16619,6 +16668,10 @@ def _try_one_shot_reply(event: MessageEvent, group_id: str) -> bool:
             )
             # Do not consume the current inbound: normal text routing may still
             # produce a useful answer, and the next event can retry the purge.
+            return False
+        if not rejected_degraded:
+            # 只是被擋成空字（不是降級句）：不吃掉當下這則，回 False 讓正常路徑回答（同上一支的理由）。
+            logger.info("one-shot blocked by outbound validation; cleared group=%s", group_id)
             return False
         completed = _mark_inbound_reply_completed_no_reply(event.reply_token)
         logger.info(
@@ -25233,6 +25286,8 @@ def _reply(
     ``suppressed``＝主訊息是否被 outbound validator／系統狀態過濾擋掉。
     主訊息被擋時，這則回覆仍可能只送出 piggyback 並回傳 True（GP2 r2/r3），
     收據的 caller 據此不要把收據點名的階段記成已通知。回傳值語意不變。
+    主訊息被擋、沒有搭車訊息時另填 ``completed``＝這裡用登記表結案成功與否（2026-12-23，
+    `_reply_or_close_if_blocked` 用）。
 
     若 reply_token 已過期（例如 redelivery）且有 group_id,
     自動 fallback 到 push_message 補送。
@@ -25474,6 +25529,9 @@ def _reply(
                             int(confirmation["confirmation_id"]),
                             str(confirmation["claim_token"]),
                         )
+                        # 先記進清單再組訊息：組訊息丟例外時，下面的 except 會把這筆一起交回（2026-12-23，
+                        # 事後審查 BP13；不然要等領取逾時才晚送）。
+                        pending_confirmation_claims.append(claim)
                         confirmation_text, confirmation_message = (
                             _text_message_with_mentions(
                                 confirmation["text"],
@@ -25487,6 +25545,7 @@ def _reply(
                         if not confirmation_text.strip():
                             # 2026-12-22：被送出前檢查擋成空字的回條不放進這批（空訊息會讓 LINE 拒收整批）。
                             # 它永遠送不出去，照「LINE 一直拒收」的做法標成放棄，不再領取。
+                            pending_confirmation_claims.pop()  # 剛放進去的這筆，改走放棄
                             try:
                                 memory.give_up_reminder_confirmations(group_id, [claim])
                             except Exception as give_up_error:
@@ -25496,7 +25555,6 @@ def _reply(
                                 )
                             logger.warning("reminder confirmation blocked; not sent group=%s", group_id)
                             continue
-                        pending_confirmation_claims.append(claim)
                         messages_to_send.append(confirmation_message)
                         message_reminder_refs.append(None)
                         riders.append(
@@ -25618,6 +25676,9 @@ def _reply(
                             pending_reminder_push_indexes.append(
                                 len(messages_to_send)
                             )
+                            # 這裡不另擋空字：`reminder_push.due_reminders_for_reply` → `_due_reminder_items`
+                            # 已經跳過組好是空字或沒有訊息的提醒（`if not text.strip() or message is None`），
+                            # 所以 item["message"] 一定有（2026-12-23，事後審查 BP14 核對）。
                             messages_to_send.append(
                                 item.get("message")
                                 or _text_message_with_mentions(
@@ -25830,7 +25891,10 @@ def _reply(
         if not messages_to_send:
             logger.info("reply suppressed with no piggyback messages group=%s", group_id)
             if primary_suppressed:
-                _mark_inbound_reply_completed_no_reply(reply_token)
+                completed = _mark_inbound_reply_completed_no_reply(reply_token)
+                if primary_delivery is not None:
+                    # 2026-12-23（事後審查 BP1／BP11）：呼叫端據此知道這裡已經結案，不再用 message id 結一次
+                    primary_delivery["completed"] = completed
             return False
         # 爸媽運動提醒（PLAN A phase 2）：只搭在咪寶本來就要送的主回覆上（沒有主訊息、卡片、不帶輔助訊息的
         # 回覆都不放），排在最後、不擠掉到期提醒（要有空位）。開關關著時連候選都不看：零 DB、零 import。
