@@ -87,11 +87,17 @@ def test_enqueue_skips_non_candidate(temp_db):
     assert memory.list_pending_reminder_retries("G1") == []
 
 
-def test_delete_stale_pending_reminders_keeps_recent_past(temp_db):
+def test_delete_stale_pending_reminders_keeps_recent_past(temp_db, monkeypatch):
     import time
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
     import memory
 
-    now = int(time.time())
+    now = int(datetime(2099, 11, 15, 12, 0, tzinfo=ZoneInfo("Asia/Taipei")).timestamp())
+    monkeypatch.setattr(time, "time", lambda: float(now))
+    # since 2026-12-24 a generic reminder waits until its own day is over, then stays as a record
+    yesterday_id = memory.add_reminder("G1", "U1", "昨天提醒", now - 86400)
     stale_id = memory.add_reminder("G1", "U1", "過期提醒", now - 7200)
     recent_id = memory.add_reminder("G1", "U1", "剛過提醒", now - 1800)
     future_id = memory.add_reminder("G1", "U1", "未來提醒", now + 7200)
@@ -103,11 +109,12 @@ def test_delete_stale_pending_reminders_keeps_recent_past(temp_db):
         rows = dict(
             c.execute(
                 "SELECT reminder_id, status FROM reminders "
-                "WHERE reminder_id IN (?, ?, ?)",
-                (stale_id, recent_id, future_id),
+                "WHERE reminder_id IN (?, ?, ?, ?)",
+                (yesterday_id, stale_id, recent_id, future_id),
             ).fetchall()
         )
-    assert stale_id not in rows
+    assert rows[yesterday_id] == "expired"
+    assert rows[stale_id] == "pending"
     assert rows[recent_id] == "pending"
     assert rows[future_id] == "pending"
 

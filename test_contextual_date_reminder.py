@@ -884,6 +884,7 @@ def test_stale_cleanup_preserves_same_day_contextual_catchup(temp_db, monkeypatc
             [
                 ("G1", "U1", "指定日期", remind_at, "contextual_date_once", "C1:lead:0"),
                 ("G1", "U1", "一般來源提醒", remind_at, "other_source", "O1"),
+                ("G1", "U1", "行事曆提醒", remind_at, "calendar_event", "E1"),
             ],
         )
 
@@ -891,7 +892,8 @@ def test_stale_cleanup_preserves_same_day_contextual_catchup(temp_db, monkeypatc
 
     with sqlite3.connect(temp_db) as conn:
         statuses = dict(conn.execute("SELECT action,status FROM reminders"))
-    assert statuses == {"指定日期": "pending", "一般來源提醒": "expired"}
+    # since 2026-12-24 only a calendar mirror expires before its day is over
+    assert statuses == {"指定日期": "pending", "一般來源提醒": "pending", "行事曆提醒": "expired"}
 
 
 def test_repair_backup_is_created_private_and_consistent(temp_db, tmp_path):

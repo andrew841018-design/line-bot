@@ -475,6 +475,7 @@ MAY_PING = {
     # never pings: listed so that a change here is seen
     "main._reply builds with False": 2,  # a queued answer, a model wrote it; a stored confirmation (D2)
     "main._drain_pending_for_group builds with False": 1,  # a queued answer: a model wrote it
+    "main._digest_message builds with False": 1,  # the evening digest: a model wrote it
     "main._exercise_nudge_message builds with nothing": 1,
     "main._handle_calendar_query builds with nothing": 1,
     "main._handle_todo_query builds with nothing": 1,

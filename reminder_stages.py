@@ -7,7 +7,9 @@ can never drift apart, and this module imports neither of them (no cycle).
 
 Ladder (Andrew 2026-05-08, unchanged): weekly for 7–30 days out, then 3 days,
 1 day, 4 hours, 2 hours, 1 hour and at the time.  Windows never overlap, so a
-missed stage is never replayed later: once its window has closed it is gone.
+missed stage is never pushed later: once its window has closed it is gone.
+(Since 2026-12-24 a missed at-time push may still ride on a reply the same day:
+``reminder_push.late_reminders_for_reply``.)
 """
 
 from __future__ import annotations

@@ -915,6 +915,7 @@ MAY_PING_A_MEMBER = {
     'main._try_one_shot_reply builds members with True, explicit_only=False': 1,  # a file a person writes: a bare name pings
     'main._reply builds members with False, explicit_only=True': 1,  # a queued answer riding along: a model wrote it
     'main._drain_pending_for_group builds members with False, explicit_only=True': 1,  # a queued answer: a model wrote it
+    'main._digest_message builds members with False, explicit_only=True': 1,  # the evening digest: a model wrote it
     'main._handle_todo_query builds members with nothing, explicit_only=True': 1,  # lists ping nobody (2026-11-13)
     'main._handle_calendar_query builds members with nothing, explicit_only=True': 1,
     'main._exercise_nudge_message builds members with nothing, explicit_only=True': 1,

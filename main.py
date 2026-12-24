@@ -25769,6 +25769,7 @@ def _reply(
     # the riders one by one when LINE refuses a text reply with a 400 that names a message
     # (_recover_rejected_reply); never keyed by id(message), the list is rebuilt by drop_indexes.
     riders: list[reply_riders.Rider | None] = [] if primary_suppressed else [None]
+    late_reminder_ids: set[int] = set()
     nudge_slot: reply_riders.NudgeSlot | None = None
     digest_rider: reply_riders.Rider | None = None
     digest_send_started = False
@@ -25988,12 +25989,22 @@ def _reply(
                         receipt_event_rows = _rp.same_event_ids(
                             group_id, receipt_reminder_ids
                         )
-                        for item in _rp.due_reminders_for_reply(
-                            group_id,
-                            limit=remaining
-                            + len(receipt_reminder_ids)
-                            + len(receipt_event_rows),
-                        ):
+                        item_limit = (
+                            remaining + len(receipt_reminder_ids) + len(receipt_event_rows)
+                        )
+                        # Due now first, then today's reminders the push quota kept from
+                        # going out.  Only here, beside an answer: the fast path would
+                        # send them instead of one (2026-12-24).
+                        late_items = (
+                            []
+                            if primary_suppressed
+                            else _rp.late_reminders_for_reply(group_id, limit=item_limit)
+                        )
+                        late_reminder_ids = {int(item["reminder_id"]) for item in late_items}
+                        for item in [
+                            *_rp.due_reminders_for_reply(group_id, limit=item_limit),
+                            *late_items,
+                        ]:
                             if len(messages_to_send) >= 5:
                                 break
                             if (
@@ -26668,6 +26679,12 @@ def _reply(
                     claim.get("reminder_id"),
                     group_id,
                 )
+        late_sent = sum(
+            int(claim.get("reminder_id") or 0) in late_reminder_ids
+            for claim in natural_delivery_claims
+        )
+        if late_sent:
+            logger.info("late reminders delivered with a reply count=%d", late_sent)
         reminder_delivery_settled = True
     finally:
         delivery_claims = [*event_delivery_claims, *natural_delivery_claims]

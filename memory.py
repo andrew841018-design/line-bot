@@ -5081,6 +5081,17 @@ _NATURAL_DELIVERY_STAGES = {
 }
 _CALENDAR_DELIVERY_OFFSETS = {30, 7, 3, 2, 1, 0}
 _REMINDER_DELIVERY_STALE_SECONDS = 15 * 60
+EXPIRED_GENERIC_KEEP_DAYS = 30
+# A push whose outcome LINE never told (timeout, 5xx).  The push itself may retry with its own key, but
+# a reply cannot carry that key, so the reminder is not sent again with one (2026-12-24).  Its own
+# occurrence and state: no other reader of the claims table sees it.
+_PUSH_UNKNOWN = "push_unknown"
+
+
+def _push_unknown_occurrence(remind_at: object) -> str:
+    """Per time: a reminder moved to another time is owed again."""
+    return f"{_PUSH_UNKNOWN}:{int(remind_at)}"
+
 
 
 def _delivery_retry_key(seed: str) -> str:
@@ -5442,6 +5453,42 @@ def _delivery_claim_where(claim: dict) -> tuple[tuple[object, ...], str]:
         "AND occurrence=? AND claim_token=?"
     )
     return params, where
+
+
+def note_push_outcome_unknown(claim: dict) -> None:
+    """Remember that this reminder's at-time push may have reached the family."""
+    with _lock, _conn() as c:
+        c.execute(
+            "INSERT OR IGNORE INTO reminder_delivery_claims("
+            "group_id, delivery_kind, subject_ref, occurrence, transport, state, "
+            "claim_token, retry_key, claimed_at"
+            ") VALUES (?, 'natural', ?, ?, 'push', ?, ?, ?, ?)",
+            (
+                str(claim["group_id"]), str(claim["subject_ref"]),
+                _push_unknown_occurrence(claim["expected_remind_at"]), _PUSH_UNKNOWN,
+                str(claim["claim_token"]), str(claim["retry_key"]), int(_time.time()),
+            ),
+        )
+
+
+def reminders_maybe_delivered(group_id: str, rows: list[dict]) -> set[int]:
+    """Those of ``rows`` whose at-time delivery is in flight, or may have gone out already."""
+    with _conn() as c:
+        found = {
+            (str(row[0]), str(row[1]))
+            for row in c.execute(
+                "SELECT subject_ref, occurrence FROM reminder_delivery_claims "
+                "WHERE group_id=? AND delivery_kind='natural' "
+                "AND (occurrence='now' OR state=?)",
+                (group_id, _PUSH_UNKNOWN),
+            ).fetchall()
+        }
+    return {
+        int(row["reminder_id"])
+        for row in rows
+        if (str(row["reminder_id"]), "now") in found
+        or (str(row["reminder_id"]), _push_unknown_occurrence(row["remind_at"])) in found
+    }
 
 
 def release_reminder_delivery_claim(claim: dict) -> bool:
@@ -7121,7 +7168,8 @@ def list_generic_reminders_between(
             "SELECT reminder_id, group_id, user_id, action, remind_at, "
             "created_at, status, source_kind, source_ref, source_text, mention_aliases "
             "FROM reminders "
-            "WHERE status IN ('pending','done','expired') AND group_id=? "
+            "WHERE (status IN ('pending','done') OR (status='expired' AND pushed_now=1)) "
+            "AND group_id=? "
             "AND remind_at>=? AND remind_at<? "
             "AND COALESCE(source_kind, '')='' "
             "AND COALESCE(source_ref, '')='' "
@@ -7423,12 +7471,18 @@ def delete_stale_pending_reminders(
     grace_seconds: int = 3600,
     group_id: str | None = None,
 ) -> int:
-    """Clean pending reminders that are clearly past their due window.
+    """Expire pending reminders that are clearly past their due window.
 
     `reminder_push` still has a ±15 minute "now" stage. A 1-hour default grace
-    keeps that path intact. Generic rows are deleted. Source-linked rows become
-    ``expired`` instead: later calendar offsets still need that durable row so
-    a user can cancel future notifications without deleting the calendar event.
+    keeps that path intact.  Two groups wait until their own day is over:
+    前一天／當天 rows, and since 2026-12-24 (Andrew) every reminder except a
+    calendar mirror, so one LINE refused for quota can still ride on a reply
+    the same day (``reminder_push.late_reminders_for_reply``) and can still be
+    cancelled or moved.  Every row becomes ``expired`` and is kept as a record;
+    a generic one drops the family's own message and is deleted after
+    ``EXPIRED_GENERIC_KEEP_DAYS`` (only rows this function emptied: older
+    expired rows keep their message and are not touched).  A row being
+    delivered right now is left for the next run.
     """
     import time
     from datetime import datetime
@@ -7442,38 +7496,35 @@ def delete_stale_pending_reminders(
         second=0,
         microsecond=0,
     )
-    contextual_cutoff = int(today_tw.timestamp())
+    day_start = int(today_tw.timestamp())
+    group_sql, group_params = ("", ()) if group_id is None else ("AND group_id=? ", (group_id,))
     with _lock, _conn() as c:
         c.execute("BEGIN IMMEDIATE")
-        if group_id is not None:
-            expired = c.execute(
-                "UPDATE reminders SET status='expired' "
-                "WHERE status='pending' AND group_id=? AND remind_at < ? "
-                "AND source_kind<>'' AND source_ref<>'' "
-                "AND NOT (source_kind='contextual_date_once' AND remind_at>=?)",
-                (group_id, cutoff, contextual_cutoff),
-            ).rowcount
-            deleted = c.execute(
-                "DELETE FROM reminders "
-                "WHERE status='pending' AND group_id=? AND remind_at < ? "
-                "AND (source_kind='' OR source_ref='')",
-                (group_id, cutoff),
-            ).rowcount
-        else:
-            expired = c.execute(
-                "UPDATE reminders SET status='expired' "
-                "WHERE status='pending' AND remind_at < ? "
-                "AND source_kind<>'' AND source_ref<>'' "
-                "AND NOT (source_kind='contextual_date_once' AND remind_at>=?)",
-                (cutoff, contextual_cutoff),
-            ).rowcount
-            deleted = c.execute(
-                "DELETE FROM reminders "
-                "WHERE status='pending' AND remind_at < ? "
-                "AND (source_kind='' OR source_ref='')",
-                (cutoff,),
-            ).rowcount
-        return int(expired) + int(deleted)
+        expired = c.execute(
+            "UPDATE reminders SET status='expired', "
+            "source_text=CASE WHEN source_kind='' OR source_ref='' THEN NULL ELSE source_text END, "
+            "merged_details=CASE WHEN source_kind='' OR source_ref='' THEN '[]' "
+            "ELSE merged_details END "
+            f"WHERE status='pending' {group_sql}"
+            "AND remind_at < CASE WHEN source_kind='calendar_event' AND source_ref<>'' "
+            "THEN ? ELSE ? END "
+            "AND NOT EXISTS (SELECT 1 FROM reminder_delivery_claims AS claim "
+            "WHERE claim.group_id=reminders.group_id AND claim.delivery_kind='natural' "
+            "AND claim.subject_ref=CAST(reminders.reminder_id AS TEXT) "
+            "AND claim.state='sending' AND claim.claimed_at>=?)",
+            (*group_params, cutoff, min(cutoff, day_start), now - _REMINDER_DELIVERY_STALE_SECONDS),
+        ).rowcount
+        c.execute(
+            f"DELETE FROM reminders WHERE status='expired' {group_sql}"
+            "AND (source_kind='' OR source_ref='') AND source_text IS NULL "
+            "AND pushed_now=0 AND remind_at < ?",
+            (*group_params, now - EXPIRED_GENERIC_KEEP_DAYS * 86400),
+        )
+        c.execute(
+            f"DELETE FROM reminder_delivery_claims WHERE state=? {group_sql}AND claimed_at < ?",
+            (_PUSH_UNKNOWN, *group_params, now - EXPIRED_GENERIC_KEEP_DAYS * 86400),
+        )
+        return int(expired)
 
 
 def expire_old_reminders(threshold_seconds: int = 86400 * 3) -> int:
@@ -7563,6 +7614,8 @@ def reminders_between(group_id: str, lo_ts: int, hi_ts: int) -> list[dict]:
             "pushed_4hr, pushed_2hr, pushed_1hr, pushed_now, "
             "mention_aliases, time_kind, merged_details, push_keep_stage, status "
             "FROM reminders WHERE group_id=? AND remind_at >= ? AND remind_at < ? "
+            # a reminder the family never got must not hide its todo once its day is over (2026-12-24)
+            "AND NOT (status='expired' AND pushed_now=0 AND (source_kind='' OR source_ref='')) "
             "ORDER BY remind_at, reminder_id",
             (group_id, int(lo_ts), int(hi_ts)),
         ).fetchall()

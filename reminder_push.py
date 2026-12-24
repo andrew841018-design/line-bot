@@ -25,6 +25,7 @@ import re
 import time
 import unicodedata
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -86,9 +87,12 @@ def _send_once(
     Returns ("sent", response) | ("taken", None): the retry key was accepted
     earlier (409) | ("refused", None): LINE answered a 4xx other than 409/429,
     so it sent nothing and the same message will not do better | ("failed",
-    None): 429, or a 5xx / timeout / connection error on every try (the
-    message may have gone out, so only this key may carry it again).
+    None): 429, so it sent nothing | ("unknown", None): a 5xx / timeout /
+    connection error on every try, or on one before a 429 (the message may
+    have gone out, so only this key may carry it again).  A refusal after one
+    is still a refusal: LINE would have refused the first try's same content.
     """
+    maybe_sent = False
     for attempt in range(max_retries):
         try:
             with ApiClient(cfg) as api_client:
@@ -114,12 +118,13 @@ def _send_once(
             # text test is only for a failure that has no status at all.
             if status == 429 or (status is None and "429" in str(e)):
                 logger.warning("LINE push 429 quota (group=%s) — no retry", group_id)
-                return "failed", None
+                return ("unknown" if maybe_sent else "failed"), None
             if status is not None and 400 <= status < 500:
                 logger.warning(
                     "LINE push refused (group=%s): %s", group_id, _failure_detail(e)
                 )
                 return "refused", None
+            maybe_sent = True
             if attempt < max_retries - 1:
                 wait = 2 ** attempt
                 logger.info(
@@ -132,7 +137,7 @@ def _send_once(
                 "LINE push failed after %d attempts (group=%s): %s",
                 max_retries, group_id, _failure_detail(e),
             )
-            return "failed", None
+            return "unknown", None
     return "failed", None
 
 
@@ -145,8 +150,9 @@ def _push_to_group(
     source_kind: str = "",
     source_ref: str = "",
     retry_key: str | None = None,
+    on_unknown: Callable[[], None] | None = None,
 ) -> bool:
-    """推到 LINE 群組。失敗回 False。
+    """推到 LINE 群組。失敗回 False；結果不明（5xx、逾時）時先呼叫 ``on_unknown``。
 
     2026-05-29 加 retry 防 transient 5xx（GP2#2）：
       - 429（monthly quota / rate limit）：不重試，立即 False
@@ -180,6 +186,8 @@ def _push_to_group(
         outcome, response = _send_once(cfg, group_id, plain, plain_key, max_retries)
     if outcome == "taken":
         return True
+    if outcome == "unknown" and on_unknown is not None:
+        on_unknown()
     if outcome != "sent":
         return False
     # LINE 已接受後，archive 失敗不可觸發 retry，否則會重複推播。
@@ -244,6 +252,8 @@ _STAGE_LABELS = {
     "now": "（**現在 / 即將到時**）",
 }
 _DAY_BASED_STAGES = {"weekly", "3d", "1d"}
+LATE_AFTER_SECONDS = 15 * 60  # the at-time push window closes here
+_REPLACEMENT_HORIZON_SECONDS = 2 * 86400  # 「改明天」 replaces a missed one, 「下個月」 does not
 
 
 def _stage_label(
@@ -254,9 +264,9 @@ def _stage_label(
     source_kind: str = "",
 ) -> str:
     """Return a human label based on the target calendar date, not the window."""
-    if stage == "now" and source_kind == "contextual_date_once":
+    if stage == "now":
         now_ts = int(datetime.now(_TW).timestamp()) if now is None else now
-        if now_ts - int(remind_at) > 15 * 60:
+        if now_ts - int(remind_at) > LATE_AFTER_SECONDS:
             return "（今天，補送）"
     if stage in _DAY_BASED_STAGES:
         now_ts = int(datetime.now(_TW).timestamp()) if now is None else now
@@ -401,6 +411,35 @@ def _now_ts() -> int:
     return int(time.time())
 
 
+def _due_item(r: dict, stage: str, now: int) -> dict | None:
+    """What the senders need to deliver ``r`` at ``stage``; None when its text did not pass."""
+    text, message = _build_push_text_and_message(r, stage, now=now)
+    if not text.strip() or message is None:
+        logger.info(
+            "skip reminder due item after validation rid=%s stage=%s",
+            r.get("reminder_id"),
+            stage,
+        )
+        return None
+    return {
+        "reminder_id": r["reminder_id"],
+        "group_id": r["group_id"],
+        "stage": stage,
+        "text": text,
+        "message": message,
+        "action": r["action"],
+        "remind_at": r["remind_at"],
+        "weekly_count": int(r.get("weekly_count") or 0),
+        "user_id": str(r.get("user_id") or ""),
+        "source_kind": str(r.get("source_kind") or ""),
+        "source_ref": str(r.get("source_ref") or ""),
+        "source_text": str(r.get("source_text") or ""),
+        "mention_aliases": list(r.get("mention_aliases") or []),
+        "time_kind": r.get("time_kind"),
+        "merged_details": list(r.get("merged_details") or []),
+    }
+
+
 def _due_reminder_items(
     group_id: str | None = None,
     limit: int = 10_000,
@@ -425,33 +464,9 @@ def _due_reminder_items(
         stage = _decide_stage(r, now)
         if stage is None:
             continue
-        text, message = _build_push_text_and_message(r, stage, now=now)
-        if not text.strip() or message is None:
-            logger.info(
-                "skip reminder due item after validation rid=%s stage=%s",
-                r.get("reminder_id"),
-                stage,
-            )
-            continue
-        due.append(
-            {
-                "reminder_id": r["reminder_id"],
-                "group_id": r["group_id"],
-                "stage": stage,
-                "text": text,
-                "message": message,
-                "action": r["action"],
-                "remind_at": r["remind_at"],
-                "weekly_count": int(r.get("weekly_count") or 0),
-                "user_id": str(r.get("user_id") or ""),
-                "source_kind": str(r.get("source_kind") or ""),
-                "source_ref": str(r.get("source_ref") or ""),
-                "source_text": str(r.get("source_text") or ""),
-                "mention_aliases": list(r.get("mention_aliases") or []),
-                "time_kind": r.get("time_kind"),
-                "merged_details": list(r.get("merged_details") or []),
-            }
-        )
+        item = _due_item(r, stage, now)
+        if item is not None:
+            due.append(item)
         if len(due) >= limit:
             break
     return due
@@ -468,6 +483,89 @@ def due_reminders_for_reply(
     if limit <= 0 or not group_id:
         return []
     return _due_reminder_items(group_id=group_id, limit=limit, now=now)
+
+
+def _spoken_for(late: dict, newer: dict, same_event) -> bool:
+    """Whether a later row makes resending ``late`` pointless.
+
+    A row written after ``late``'s time had passed replaces it when it is the
+    same event or the same person's same words, whatever became of it: pushed,
+    still ahead, or cancelled.  Two rows written ahead (08:00 and 20:00 吃藥)
+    are two reminders, so the missed one is still owed; two wordings of one
+    event written ahead are told once.
+    """
+    if int(newer["reminder_id"]) <= int(late["reminder_id"]) or not _foldable(newer):
+        return False
+    if newer.get("status") == "cancelled":
+        # Cancelled by the fold, not by the family: ``late`` already carries its words.
+        own_words = memory.merged_detail_key(
+            str(newer.get("action") or ""), str(newer.get("source_text") or "")
+        )
+        if any(
+            isinstance(item, dict) and item.get("key") == own_words
+            for item in late.get("merged_details") or []
+        ):
+            return False
+    one_event = same_event(late, newer)
+    if int(newer.get("created_at") or 0) > int(late["remind_at"]):
+        return one_event or (
+            str(newer.get("user_id") or "") == str(late.get("user_id") or "")
+            and _wording_core(newer.get("action")) == _wording_core(late.get("action"))
+        )
+    return one_event and newer.get("status") != "cancelled"
+
+
+def late_reminders_for_reply(
+    group_id: str, limit: int, now: int | None = None
+) -> list[dict]:
+    """Today's reminders whose at-time push never went out, for one reply (2026-12-24).
+
+    LINE's monthly push quota runs out mid-month; a reply costs none.  They go
+    out at most once, only beside 咪寶's own answer (never instead of it), and
+    not when the push may have arrived, when the one stage the family kept did
+    arrive, or when a later row speaks for it (``_spoken_for``).  Calendar
+    mirrors are not resent; 前一天／當天 rows already have their own same-day
+    resend.  Never raises: the reminders due now must not be lost with these.
+    """
+    if limit <= 0 or not group_id:
+        return []
+    try:
+        now = _now_ts() if now is None else now
+        today = _tw_date(now)
+        rows = memory.list_pending_reminders_full(group_id, dedupe=False)
+        late = [
+            row
+            for row in rows
+            if now - int(row["remind_at"]) > LATE_AFTER_SECONDS
+            and _tw_date(row["remind_at"]) == today
+            and not int(row.get("pushed_now") or 0)
+            and str(row.get("source_kind") or "") not in {"calendar_event", "contextual_date_once"}
+            and reminder_stages.keep_allows(row, "now")
+        ]
+        if not late:
+            return []
+        maybe_delivered = memory.reminders_maybe_delivered(group_id, late)
+        # Not the fold's one-clock rule: two errands at one clock are both owed.
+        same_event = _same_event_pair_test(clock_rule=False)
+        later_rows = memory.reminders_between(
+            group_id, min(int(row["remind_at"]) for row in late), now + _REPLACEMENT_HORIZON_SECONDS
+        )
+        items: list[dict] = []
+        for row in late:
+            rid = int(row["reminder_id"])
+            if rid in maybe_delivered:
+                continue
+            if any(_spoken_for(row, other, same_event) for other in later_rows):
+                continue
+            item = _due_item(row, "now", now)
+            if item is not None:
+                items.append(item)
+            if len(items) >= limit:
+                break
+        return items
+    except Exception as exc:
+        logger.warning("late reminders skipped: %s", type(exc).__name__)
+        return []
 
 
 def mark_reminders_pushed(reminders: list[tuple[int, str]]) -> int:
@@ -766,7 +864,12 @@ def plan_folds(
         )
 
     def grow(component: list[dict], allow_riders: bool) -> tuple[dict, list[dict], set[int]]:
-        primary = min(component, key=_primary_rank)
+        # A row whose at-time window has closed only waits for a reply (2026-12-24): folding a
+        # later reminder into it would keep that one from being pushed at its own time.
+        primary = min(
+            component,
+            key=lambda row: (now - int(row["remind_at"]) > LATE_AFTER_SECONDS, _primary_rank(row)),
+        )
         names = tuple(
             dict.fromkeys(
                 alias for member in component for alias in (member.get("mention_aliases") or [])
@@ -1346,7 +1449,7 @@ def push_reminders(dry_run: bool = False) -> int:
         grace_seconds=STALE_PENDING_GRACE_SECONDS
     )
     if deleted:
-        logger.info("cleaned %d stale pending reminders", deleted)
+        logger.info("expired %d past reminders", deleted)
 
     fold_due_duplicates()
 
@@ -1451,6 +1554,18 @@ def _push_due_item(item: dict, riders: list[dict] | None = None) -> int:
                 reminder_id,
             )
 
+    unrecorded: list[dict] = []
+
+    def note_unknown() -> None:
+        for each, _each_id, each_stage in claims:
+            if each_stage != "now":
+                continue
+            try:
+                memory.note_push_outcome_unknown(each)
+            except Exception as exc:  # e.g. a locked DB: the other reminders still go out
+                logger.warning("push outcome not recorded: %s", type(exc).__name__)
+                unrecorded.append(each)
+
     ok = _push_to_group(
         group_id,
         item["text"],
@@ -1459,6 +1574,7 @@ def _push_due_item(item: dict, riders: list[dict] | None = None) -> int:
         source_kind=str(item.get("source_kind") or ""),
         source_ref=str(item.get("source_ref") or ""),
         retry_key=str(claim["retry_key"]),
+        on_unknown=note_unknown,
     )
     if ok:
         for each, each_id, each_stage in claims:
@@ -1471,7 +1587,8 @@ def _push_due_item(item: dict, riders: list[dict] | None = None) -> int:
         logger.info("pushed rid=%d stage=%s", reminder_id, stage)
         return 1
     for each, _each_id, _each_stage in claims:
-        memory.release_reminder_delivery_claim(each)
+        if each not in unrecorded:  # kept, its own claim says the push may have arrived
+            memory.release_reminder_delivery_claim(each)
     logger.warning(
         "push failed rid=%d stage=%s, will retry next run",
         reminder_id, stage,
