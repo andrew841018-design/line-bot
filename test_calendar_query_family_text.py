@@ -45,7 +45,7 @@ def calendar_harness(monkeypatch):
     monkeypatch.setattr(main, "_append_bot_turn", lambda *_a, **_k: None)
     monkeypatch.setattr(main.settings, "bot_muted", False, raising=False)
 
-    captured: dict = {"sent": [], "closed": []}
+    captured: dict = {"sent": [], "closed": [], "closed_nonactive": []}
 
     class FakeMessagingApi:
         def __init__(self, _api_client):
@@ -74,7 +74,12 @@ def calendar_harness(monkeypatch):
     monkeypatch.setattr(main, "_get_line_config", lambda: object())
     monkeypatch.setattr(main, "_mark_inbound_reply_succeeded", lambda *_a, **_k: None)
     monkeypatch.setattr(main, "_archive_sent_texts", lambda *_a, **_k: None)
-    monkeypatch.setattr(main.memory, "mark_inbound_events_completed_no_reply", fake_close)
+    def fake_close_nonactive(group_id, message_ids):
+        captured["closed_nonactive"].append((group_id, list(message_ids)))
+        return len(message_ids)
+
+    monkeypatch.setattr(main.memory, "mark_inbound_events_completed_no_reply", fake_close_nonactive)
+    monkeypatch.setattr(main.memory, "mark_active_inbound_events_completed_no_reply", fake_close)
 
     event = SimpleNamespace(
         reply_token="synthetic-calendar-token",
@@ -102,3 +107,4 @@ def test_an_empty_calendar_reply_is_not_sent_and_the_event_is_closed(calendar_ha
 
     assert calendar_harness.captured["sent"] == []
     assert calendar_harness.captured["closed"] == [(GROUP, ["MSGCAL0001"])]
+    assert calendar_harness.captured["closed_nonactive"] == []
