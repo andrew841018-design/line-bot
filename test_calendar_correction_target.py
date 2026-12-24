@@ -27,6 +27,15 @@ def world(monkeypatch):
     box = SimpleNamespace(replies=[], kwargs=[], now=NOW, sent=None, stale=False)
 
     monkeypatch.setattr(main, "_calendar_correction_now", lambda _event: (box.now, box.sent or box.now, box.stale))
+    real_answer = main._calendar_correction_answer
+
+    def answer(*args):
+        box.status, box.why = "error", ""
+        result = real_answer(*args)
+        box.status, box.why = result[0], result[1]
+        return result
+
+    monkeypatch.setattr(main, "_calendar_correction_answer", answer)
     monkeypatch.setattr(calendar_db, "_today_tw", lambda: box.now.date())
     monkeypatch.setattr("time.time", lambda: box.now.timestamp())
     monkeypatch.setattr(main.burst_filter, "cancel_burst", lambda _gid: [])
@@ -65,7 +74,7 @@ def world(monkeypatch):
                 (G, user, action, at, 0, action, json.dumps(list(people), ensure_ascii=False)),
             ).lastrowid
 
-    def say(text, user="U_X", message_id=None):
+    def say(text, user="U_X", message_id=None, broken=False):
         box.count += 1
         ev = SimpleNamespace(
             reply_token="rt",
@@ -73,6 +82,8 @@ def world(monkeypatch):
             message=SimpleNamespace(id=message_id or f"m{box.count}", text=text, quoted_message_id=None, mention=None),
         )
         assert main._try_handle_calendar_correction(ev, G, text) is True
+        # "nothing changed" must be a decision, never a crash that also changes nothing
+        assert broken == (box.status in {"error", "unavailable", "invalid"}), (text, box.status, box.why)
         return box.replies[-1]
 
     def shown(event_id):
@@ -249,7 +260,7 @@ SUN, THU = date(2026, 11, 29), date(2026, 12, 31)
     (THU, "1月9號", "2027-01-09"), (THU, "2027.1.9", "2027-01-09"),
 ])
 def test_new_days_by_hand(today, words, expected):
-    days = cc.read_days(cc.nfkc(words), reader(today), event_day="2027-01-02")
+    days = cc.read_days(cc.nfkc(words), reader(today), event_day=today.isoformat())
     assert (days.status, [d.isoformat() for d in days.days]) == ("ok", [expected])
 
 
@@ -449,9 +460,9 @@ def test_anything_that_breaks_writes_nothing_and_still_answers(world, monkeypatc
     text = {"event_shown_title": "羽球改到晚上8點", "correct_event_and_reminder_by_id": "聚餐改到晚上8點"}.get(broken[1], "倒垃圾改到晚上8點")
     monkeypatch.setattr(*broken, boom)
     with caplog.at_level(logging.DEBUG):
-        assert "這次沒有更改" in world.say(text)
+        assert "這次沒有更改" in world.say(text, broken=True)
     assert world.everything() == before
-    logged = " ".join(r.getMessage() for r in caplog.records)
+    logged = caplog.text  # with any traceback
     assert "RuntimeError" in logged and not any(w in logged for w in ("羽球", "聚餐", "倒垃圾"))
 
 
@@ -463,9 +474,303 @@ def test_no_log_line_holds_the_words(world, caplog, text):
     world.plain("倒垃圾", "2026-11-21", "20:00")
     with caplog.at_level(logging.DEBUG):
         world.say(text, user="U_TEST_A")
-    logged = " ".join(r.getMessage() for r in caplog.records)
+    logged = caplog.text  # with any traceback
     assert "calendar correction handled" in logged
     assert not any(w in logged for w in (text, "聚餐", "羽球", "打球", "火鍋", "倒垃圾", "回診", "測試成員", "U_TEST_A"))
+
+
+# ── 2026-12-24 post-review: the new value is one clause of days, times and filler ──
+
+
+@pytest.mark.parametrize("text", [
+    "聚餐改到晚上8點，明天記得帶禮物", "聚餐改到晚上8點，週五前回覆我", "聚餐改到晚上8點，2/3的人可以", "聚餐改到週六，我6點去接媽媽",  # privacy-safe-fixture
+    "聚餐改到週六，羽球改到晚上8點", "聚餐改到晚上8點\n羽球改到明天", "聚餐改到晚上8點 還有明天要倒垃圾", "聚餐改到11/24，看牙醫改到晚上8點",  # privacy-safe-fixture
+    "聚餐改到明天早上晚上8點", "聚餐改到晚上零點", "聚餐改到明天半夜12點", "聚餐改到12/5-12/6", "聚餐改到12/5-6", "聚餐改到禮拜三點",  # privacy-safe-fixture
+    "聚餐改到兩三天後", "聚餐改到十五六天後", "聚餐改到一百二十天後", "聚餐改到3-4天後", "聚餐改成一百天後", "聚餐改到幾天後",
+    "聚餐改成六個人", "聚餐改成兩桌", "聚餐改成老地方", "聚餐改成照舊", "聚餐改成包廂", "聚餐改成大安運動中心", "聚餐改成你們決定", "聚餐改成平日",
+    "中午的聚餐改到下午2點", "早上的聚餐改到晚上8點", "聚餐改到11點到下午2點",
+])
+def test_anything_mixed_or_unreadable_changes_nothing(world, text):
+    world.event("全家聚餐", "2026-11-22")
+    world.event("全家打球", "2026-11-23", "18:00")
+    world.event("看牙醫", "2026-11-25", "10:00")
+    before = world.everything()
+    assert "沒有更改" in world.say(text) or "找不到" in world.replies[-1]
+    assert world.everything() == before
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("聚餐改到明天下午大約3點", ("2026-11-21", "15:00")), ("聚餐改到明天下午，3點", ("2026-11-21", "15:00")),  # privacy-safe-fixture
+    ("聚餐改到明天晚上大概8點", ("2026-11-21", "20:00")), ("聚餐改到晚上的8點", ("2026-11-22", "20:00")),  # privacy-safe-fixture
+    ("聚餐改到8點晚上", ("2026-11-22", "20:00")), ("聚餐改到7點半到晚上9點", ("2026-11-22", "19:30")),  # privacy-safe-fixture
+    ("聚餐改到晚上8點 10個人", ("2026-11-22", "20:00")), ("聚餐改到晚上8點2個人", ("2026-11-22", "20:00")),  # privacy-safe-fixture
+    ("聚餐改到明天晚上8點線上聊", ("2026-11-21", "20:00")), ("聚餐改到明天晚上8點人都要到", ("2026-11-21", "20:00")),  # privacy-safe-fixture
+    ("聚餐改到明天晚上7點 2樓包廂", ("2026-11-21", "19:00")), ("聚餐改到晚上8點路口見", ("2026-11-22", "20:00")),  # privacy-safe-fixture
+    ("聚餐改到明天，晚上8點見", ("2026-11-21", "20:00")), ("聚餐改到11/28晚上6點，地點鼎泰豐", ("2026-11-28", "18:00")),  # privacy-safe-fixture
+    ("聚餐改到十二天後", ("2026-12-02", "19:00")), ("晚上的聚餐改到明天", ("2026-11-21", "19:00")),  # privacy-safe-fixture
+    ("聚餐提前改到晚上6點", ("2026-11-22", "18:00")), ("聚餐延後改到晚上8點", ("2026-11-22", "20:00")),  # privacy-safe-fixture
+    ("聚餐延期改到11/28", ("2026-11-28", "19:00")), ("聚餐臨時改到晚上8點", ("2026-11-22", "20:00")),  # privacy-safe-fixture
+    ("聚餐確定改到晚上8點", ("2026-11-22", "20:00")), ("聚餐由星期日改到星期六", ("2026-11-21", "19:00")),  # privacy-safe-fixture
+    ("通知：聚餐改到晚上8點", ("2026-11-22", "20:00")), ("聚餐時間有變，改到晚上8點", ("2026-11-22", "20:00")),  # privacy-safe-fixture
+    ("我們家聚餐改到晚上8點", ("2026-11-22", "20:00")), ("更正一下 聚餐晚上8點", ("2026-11-22", "20:00")),  # privacy-safe-fixture
+])
+def test_the_same_thing_said_in_other_ways(world, text, expected):
+    event = world.event("全家聚餐", "2026-11-22")
+    assert world.say(text).startswith(f"已更正：{expected[0]} {expected[1]} ")
+    assert world.shown(event) == ("全家聚餐", *expected)
+
+
+def test_a_weekday_that_could_be_two_weeks_is_not_guessed(world):
+    event = world.event("全家聚餐", "2026-12-12")
+    world.say("12/12(六)的聚餐改到週日")
+    assert world.shown(event)[1] == "2026-12-12"
+    world.say("12/12(六)的聚餐改到12/13(日)")
+    assert world.shown(event)[1] == "2026-12-13"
+    near = world.event("看牙醫", "2026-11-25", "10:00")
+    world.say("看牙醫改到禮拜五")
+    assert world.shown(near)[1] == "2026-11-27"
+
+
+@pytest.mark.parametrize("text", [
+    "幫我媽把看牙醫改到下午3點", "幫我媽的看牙醫改到下午3點", "請幫我爸看牙醫改到下午3點", "請幫我老公看牙醫改到下午3點", "我先生看牙醫改到下午3點",
+])
+@pytest.mark.parametrize("user", ["U_TEST_A", "U_TEST_B", "U_X"])
+def test_helping_my_mother_still_says_my(world, text, user):  # D10
+    for n, who in enumerate(("媽媽", "爸爸", "老公")):
+        world.event(f"{who}看牙醫", f"2026-11-{25 + n}", "10:00", [who])
+    world.event("看牙醫", "2026-11-29", "10:00")
+    before = world.everything()
+    assert "不確定是哪一位" in world.say(text, user=user)
+    assert world.everything() == before
+
+
+@pytest.mark.parametrize("who", ["全家", "我們的", "大家的"])
+def test_ours_is_not_the_classmates(world, who):
+    classmates = world.event("同學聚餐", "2026-11-24", "18:00")  # privacy-safe-fixture
+    world.say(f"{who}聚餐改到晚上8點")
+    assert world.shown(classmates)[2] == "18:00"
+    ours = world.event("全家聚餐", "2026-11-22")
+    world.say(f"{who}聚餐改到晚上8點")
+    assert (world.shown(classmates)[2], world.shown(ours)[2]) == ("18:00", "20:00")
+
+
+def test_the_name_in_the_title_comes_before_who_takes_part(world):
+    event = world.event("媽媽生日聚餐", "2026-11-25", "18:00", ["媽媽", "爸爸"])  # privacy-safe-fixture
+    world.say("爸爸生日聚餐改到晚上8點")
+    assert world.shown(event)[2] == "18:00"
+    world.say("媽媽生日聚餐改到晚上8點")
+    assert world.shown(event)[2] == "20:00"
+
+
+def test_two_people_are_not_one_of_them(world):
+    event = world.event("爸爸回診", "2026-11-25", "10:00", ["爸爸"])  # privacy-safe-fixture
+    world.say("爸媽回診改到下午2點")
+    assert world.shown(event)[2] == "10:00"
+
+
+def test_the_half_of_the_day_picks_one_of_two(world):
+    noon, night = world.event("全家聚餐", "2026-11-22", "12:00"), world.event("全家聚餐", "2026-11-22", "19:00")  # privacy-safe-fixture
+    world.say("中午的聚餐改到下午1點")
+    assert (world.shown(noon)[2], world.shown(night)[2]) == ("13:00", "19:00")
+
+
+def test_the_same_message_twice_does_not_go_on_to_a_reminder(world):
+    event, plain = world.event("看牙醫", "2026-11-21", "19:00"), world.plain("看牙醫", "2026-11-21", "18:00")
+    world.say("明天看牙醫改到後天", message_id="same")
+    after = world.everything()
+    assert "沒辦法確定是哪一筆" in world.say("明天看牙醫改到後天", message_id="same")
+    assert world.everything() == after
+    assert world.shown(event)[1] == "2026-11-22" and world.at(plain)[1] == "2026-11-21 18:00"
+
+
+def test_a_plain_reminder_keeps_its_words(world):
+    one = world.plain("吃藥", "2026-11-21")
+    world.say("吃藥改成飯後")
+    world.say("更正：吃藥是量血壓")
+    assert world.at(one)[0] == "吃藥"
+
+
+def test_a_plain_reminder_is_found_with_the_reading_that_works(world):
+    one = world.plain("倒垃圾", "2026-11-21", "20:00")
+    world.say("倒垃圾更正：時間是晚上9點")
+    assert world.at(one)[1] == "2026-11-21 21:00"
+
+
+def test_an_event_without_a_time_does_not_swallow_the_afternoon(world):
+    event = world.event("旅行", "2026-11-25", None)
+    assert "沒有更改" in world.say("旅行改到明天下午")
+    assert world.shown(event) == ("旅行", "2026-11-25", None)
+    world.say("旅行改到明天")
+    assert world.shown(event) == ("旅行", "2026-11-21", None)
+
+
+def test_past_midnight_without_a_time(world):
+    event = world.event("旅行", "2027-01-05", None)
+    world.sent, world.now = datetime(2026, 12, 31, 23, 59, tzinfo=TW), datetime(2027, 1, 1, 0, 1, tzinfo=TW)
+    world.say("旅行改到今天")
+    assert world.shown(event)[1] == "2027-01-05"
+
+
+@pytest.mark.parametrize(("status", "words"), [
+    ("terminal", "已經送出或結束"), ("conflict", "會和另一筆行程重複"), ("ambiguous", "提醒對不起來"), ("mirror_missing", "提醒對不起來"),
+    ("busy", "正在推送中"), ("invalid", "請稍後再試"), ("not_found", "請稍後再試"), ("unavailable", "請稍後再試"),
+])
+def test_every_way_a_write_is_refused_has_its_own_words(world, monkeypatch, status, words):
+    world.event("全家聚餐", "2026-11-22")
+    monkeypatch.setattr(calendar_db, "correct_event_and_reminder_by_id", lambda *_a, **_k: {"status": status})
+    assert words in world.say("聚餐改到晚上8點", broken=status in {"invalid", "unavailable"})
+
+
+def test_a_badminton_event_whose_reminder_went_out_says_so(world):
+    event = world.event("全家打球", "2026-11-22", "18:00")
+    with memory._conn() as c:
+        c.execute("UPDATE reminders SET status='expired' WHERE source_ref=?", (event,))
+    assert "已經送出或結束" in world.say("羽球改到晚上7點")
+    assert world.shown(event)[2] == "18:00"
+
+
+def test_the_list_that_goes_out_is_never_dropped_or_logged(world, caplog):
+    world.event("帶最新資料開會", "2026-11-25"), world.event("帶最新資料開會", "2026-11-26")
+    with caplog.at_level(logging.DEBUG):
+        reply = world.say("開會改到晚上8點")
+        assert main._prepare_outbound_text(reply) == reply
+    assert "不只一個行程" in reply and "最新資料" not in reply
+    assert "最新資料" not in caplog.text
+
+
+def test_a_very_long_message_is_not_read(world):
+    world.event("全家聚餐", "2026-11-22")
+    before = world.everything()
+    world.say("聚餐" + "1" * 4900 + "改到晚上8點")
+    assert world.everything() == before
+    assert cc.cuts("聚餐" + "啊" * 300 + "改到晚上8點", reader()) == []
+
+
+def test_names_that_look_like_dates(world):
+    japan, repair = world.event("日本料理", "2026-11-22"), world.plain("車子維修", "2026-11-24")
+    meeting = world.event("線上週會", "2026-11-25", "10:00")
+    world.say("11/22日本料理改到晚上8點")
+    world.say("車子維修改到下午3點")
+    world.say("線上週會改到下午2點")
+    assert (world.shown(japan)[2], world.at(repair)[1], world.shown(meeting)[2]) == ("20:00", "2026-11-24 15:00", "14:00")
+
+
+def test_a_reminder_of_the_day_before_stays_with_its_task(world):
+    world.plain("看牙醫", "2026-11-25"), world.plain("看牙醫（前一天提醒）", "2026-11-24")
+    before = world.everything()
+    world.say("11/25看牙醫改到下午3點")
+    world.say("11/24看牙醫改到下午3點")
+    assert world.status == "plain_guarded" and world.everything() == before
+
+
+def test_the_events_own_reminder_is_not_a_second_one(world):
+    event = world.event("聚餐", "2026-11-22")
+    world.say("媽媽聚餐改到晚上8點")
+    assert world.shown(event)[2] == "20:00"
+
+
+def test_the_events_reminder_moves_with_it(world):
+    world.event("全家聚餐", "2026-11-28")
+    before = world.everything()[1][0][2]
+    world.say("聚餐改到12/5晚上8點")  # privacy-safe-fixture
+    assert world.everything()[1][0][2] - before >= 6 * 86400
+
+
+def test_little_words_before_a_task(world):
+    one = world.plain("記得繳電費", "2026-11-24")
+    world.say("繳電費改到下午3點")
+    assert world.at(one) == ("記得繳電費", "2026-11-24 15:00")
+
+
+def test_a_receipt_that_cannot_be_shown_writes_nothing(world, monkeypatch):
+    one = world.plain("倒垃圾", "2026-11-21", "20:00")
+    monkeypatch.setattr(main, "_reschedule_receipt_displayable", lambda *_a, **_k: False)
+    world.say("倒垃圾改到晚上9點")
+    assert world.status == "display_unsafe" and world.at(one)[1] == "2026-11-21 20:00"
+
+
+@pytest.mark.parametrize("status", ["busy", "conflict", "duplicate", "terminal", "not_found"])
+def test_a_plain_reminder_that_cannot_move_is_explained(world, monkeypatch, status):
+    import reminder_reschedule as rr
+
+    world.plain("倒垃圾", "2026-11-21", "20:00")
+    monkeypatch.setattr(memory, "reschedule_generic_reminder", lambda *_a, **_k: {"status": status})
+    assert world.say("倒垃圾改到晚上9點") == rr.refusal_text(status)
+
+
+@pytest.mark.parametrize(("day", "text", "moved"), [
+    ("2026-11-22", "明天更正：聚餐是晚上8點", False), ("2026-11-21", "明天更正：聚餐是晚上8點", True),  # privacy-safe-fixture
+    ("2026-11-22", "明天更正：後天的聚餐是晚上8點", False), ("2026-11-28", "下週末的聚餐改到晚上8點", True),  # privacy-safe-fixture
+    ("2026-11-22", "下週末的聚餐改到晚上8點", False), ("2026-11-22", "這週的聚餐改到晚上8點", True),  # privacy-safe-fixture
+    ("2026-11-24", "下週的聚餐改到晚上8點", True), ("2026-11-24", "這週的聚餐改到晚上8點", False),  # privacy-safe-fixture
+    ("2026-11-22", "更正：這週末聚餐晚上8點", True), ("2026-11-22", "那個活動改到晚上8點", False),  # privacy-safe-fixture
+    ("2026-11-22", "剛剛寫太快，更正：聚餐是晚上8點", True),  # privacy-safe-fixture
+])
+def test_which_day_is_described(world, day, text, moved):
+    event = world.event("全家聚餐", day)
+    world.say(text)
+    assert world.shown(event)[1:] == (day, "20:00" if moved else "19:00")
+
+
+@pytest.mark.parametrize(("title", "text", "moved"), [
+    ("姊姊回診", "姐姐回診改到下午4點", True), ("媽媽回診", "老媽回診改到下午4點", True), ("爸媽結婚紀念日", "爸媽結婚紀念日改到下午4點", True),
+    ("下午茶", "下午茶改到下午4點", True), ("下午茶", "上午茶會改到下午4點", False), ("生日聚餐", "媽媽聚餐改到下午4點", False),
+])
+def test_names_of_people_and_of_times(world, title, text, moved):
+    event = world.event(title, "2026-11-24", "14:00")
+    world.say(text)
+    assert world.shown(event) == (title, "2026-11-24", "16:00" if moved else "14:00")
+
+
+def test_who_takes_part(world):
+    event = world.event("聚餐", "2026-11-24", "18:00", ["all"])  # privacy-safe-fixture
+    world.say("媽媽聚餐改到晚上8點")
+    assert world.shown(event)[2] == "18:00"
+    visitor = world.event("喝茶", "2026-11-25", "14:00", ["王小明"])
+    world.say("媽媽喝茶改到下午4點")
+    assert world.shown(visitor)[2] == "14:00"
+
+
+def test_the_one_that_names_the_person_is_preferred(world):
+    hers, nobodys = world.event("媽媽聚餐", "2026-11-24", "18:00", ["媽媽"]), world.event("聚餐", "2026-11-25", "18:00")  # privacy-safe-fixture
+    world.say("媽媽聚餐改到晚上8點")
+    assert (world.shown(hers)[2], world.shown(nobodys)[2]) == ("20:00", "18:00")
+
+
+@pytest.mark.parametrize("text", ["聚餐改成火鍋", "生日聚餐改成聚餐", "生日聚餐改成下午茶"])
+def test_no_new_name_from_part_of_the_name_or_a_time(world, text):
+    event = world.event("測試成員甲生日聚餐", "2026-11-25", "18:00", ["測試成員甲"])  # privacy-safe-fixture
+    world.say(text, user="U_TEST_A")
+    assert world.shown(event)[0] == "測試成員甲生日聚餐"
+
+
+@pytest.mark.parametrize(("event_day", "clock", "text", "why"), [
+    ("2026-11-25", "10:00", "聚餐改到今天", "past"), ("2026-11-25", "19:00", "聚餐改到450天後", "far"),  # privacy-safe-fixture
+    ("2026-11-25", "19:00", "聚餐改到401天後", "far"), ("2026-11-25", "19:00", "聚餐改到1201教室", "none"),  # privacy-safe-fixture
+    ("2026-11-25", "19:00", "聚餐改到2/30", "bad"), ("2026-11-25", "19:00", "聚餐改到13/1", "bad"),  # privacy-safe-fixture
+])
+def test_why_nothing_changed(world, event_day, clock, text, why):
+    world.event("全家聚餐", event_day, clock)
+    world.say(text)
+    assert (world.status, world.why) == ("nothing_to_change", why)
+
+
+def test_the_real_clock_uses_the_time_of_the_message():
+    now = datetime.now(TW)
+    sent = now - timedelta(hours=20)
+    at, message, stale = main._calendar_correction_now(SimpleNamespace(timestamp=int(sent.timestamp() * 1000)))
+    assert abs((message - sent).total_seconds()) < 1 and abs((at - now).total_seconds()) < 60 and not stale
+
+
+def test_a_long_list_says_there_are_more(world):
+    for n in range(7):
+        world.event("全家打球" + "很長的說明" * 8, f"2026-11-{22 + n}", "18:00")
+    lines = world.say("羽球改到晚上7點").split("\n")
+    assert lines[6] == "• 還有 2 筆" and all(len(line) <= 45 for line in lines[1:6])
+
+
+def test_the_marker_words_are_the_gates():
+    assert cc.MARKER_RE.pattern == main._CALENDAR_CORRECTION_MARKER_RE.pattern.strip("(?:)")
 
 
 # ── every combination: who × what × when × new ───────────────────────────────

@@ -397,7 +397,7 @@ def test_the_exercise_nudge_pings_only_its_own_member():
 
 
 def test_a_corrected_event_with_details_reaches_reply_with_its_mark(line, monkeypatch):
-    # Marked after its last change: the 「、」.join(details) line would have dropped an earlier mark.
+    # Marked after its last change: joining or formatting a marked text drops the mark.
     monkeypatch.setattr(main, "_parse_calendar_correction", lambda _text: {"keywords": ["開會"], "new_time": "10:00"})
     monkeypatch.setattr(
         main,

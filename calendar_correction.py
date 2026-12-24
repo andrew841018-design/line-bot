@@ -19,16 +19,18 @@ from typing import Callable, Iterable, Mapping, Optional, Sequence
 
 MAX_DAYS_AHEAD = 400  # the reach of the event search: further away it could never be corrected again (D11)
 MAX_DAYS_WITHOUT_YEAR = 365  # D8
+MAX_LENGTH = 300  # nobody corrects one event in more than this; also bounds the regular expressions
 
 MARKER_RE = re.compile(r"更正|修正|校正|改成|改為|改到|改在|改至")  # the same words as main's gate
 _RESTART_MARKERS = {"更正", "修正", "校正"}  # 「剛剛打錯了，更正：羽球是…」
 _RENAME_MARKERS = {"更正", "修正", "校正", "改成", "改為"}
 
+# The word lists come from the reminder-edit branch (b0bd53c, not live); nothing else reads them.
 KIN = (
     "爸爸", "媽媽", "哥哥", "姊姊", "姐姐", "弟弟", "妹妹", "阿公", "阿嬤", "阿媽",
     "爺爺", "奶奶", "外公", "外婆", "老公", "老婆", "老爸", "老媽", "爸", "媽",
 )
-EVERYONE = ("全家人", "全家", "大家", "所有人", "我們")
+EVERYONE = ("全家人", "全家", "我們家", "大家", "所有人", "我們")
 OUTSIDERS = (
     "舅媽", "姨媽", "姑媽", "乾媽", "大媽", "後媽", "奶媽", "繼母", "繼父", "伯母", "嬸嬸", "舅舅", "阿姨", "姑姑",
     "叔叔", "伯伯", "乾爸", "姨丈", "姑丈", "岳父", "岳母", "公公", "婆婆", "表哥", "表姊", "表姐", "表弟", "表妹",
@@ -43,15 +45,19 @@ GENERIC = frozenset({
 _LEAD = (
     "麻煩你", "幫我們把", "幫我把", "幫我們", "幫我", "請把", "麻煩", "拜託", "不好意思", "對不起", "抱歉",
     "剛剛", "剛才", "打錯", "說錯", "講錯", "寫錯", "這次", "那次", "這場", "那場", "這個", "那個", "這筆", "那筆",
-    "原本", "原定", "原來", "本來", "關於", "那就", "對了", "好的", "收到", "直接", "幫忙", "謝謝", "咪寶",
+    "通知", "一下", "原本", "原定", "原來", "本來", "關於", "那就", "對了", "好的", "收到", "直接", "幫忙", "謝謝", "咪寶",
     "從", "把", "將", "請", "那", "先", "的", "了", "喔", "哦", "啊", "欸", "嘿", "嗨", "好",
 )
 _TAIL = (
-    "的時間", "的日期", "打來說", "通知說", "說", "已經", "還是", "一下", "幫我", "時間", "日期", "就", "先", "也", "再", "還", "更", "修", "變",
-    "要", "想", "的", "了", "喔", "哦", "啦", "吧", "啊", "欸", "從",
+    "的時間", "的日期", "打來說", "通知說", "說", "已經", "還是", "一下", "幫我", "時間", "日期", "就", "先", "也", "再", "還",
+    "提前", "提早", "延後", "延期", "臨時", "確定", "時間有變", "有變", "由", "要", "想", "的", "了", "喔", "哦", "啦", "吧", "啊", "欸", "從",
 )
 # 「我」 as the one who edits, not whose event it is
-_ACTOR_ME_RE = re.compile(r"(?:請|麻煩你?)?幫我(?!們)|我(?:已經|先|剛剛|剛才)?(?:把|將)|我(?:先|剛剛|剛才|打錯|說錯|講錯|寫錯)")
+# (「幫我媽…」 and 「我先生…」 do say whose it is)
+_MINE = "|".join(sorted({*KIN, *OUTSIDERS, "先生", "太太", "兒子", "女兒", "小孩", "孩子", "家", "的", "們"}, key=len, reverse=True))
+_ACTOR_ME_RE = re.compile(
+    rf"(?:請|麻煩你?)?幫我(?!{_MINE})|我(?:已經|先|剛剛|剛才)?(?:把|將)|我(?:先(?!生)|剛剛|剛才|打錯|說錯|講錯|寫錯)"
+)
 _SYNONYMS = (
     (re.compile(r"看牙醫|看牙齒|看牙|牙醫|洗牙"), "〔牙〕"),
     (re.compile(r"打羽毛球|打羽球|羽毛球|羽球|打球"), "〔球〕"),
@@ -61,17 +67,18 @@ _ZH = {"零": 0, "〇": 0, "一": 1, "二": 2, "兩": 2, "三": 3, "四": 4, "�
 _WD = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6}
 _WK = r"(?:週|周|星期|禮拜)"
 _DATE_RE = re.compile(
-    r"(?P<ymd>(?<!\d)(?P<y>\d{4})\s*[-/.年]\s*(?P<ym>\d{1,2})\s*[-/.月]\s*(?P<yd>\d{1,2})(?!\d)\s*[日號]?)"
-    r"|(?P<md>(?<![\d/.\-])(?P<m>\d{1,2})\s*(?:/|月)\s*(?P<d>\d{1,2})(?![\d/])\s*[日號]?)"
+    r"(?P<ymd>(?<!\d)(?P<y>\d{4})\s*[-/.年]\s*(?P<ym>\d{1,2})\s*[-/.月]\s*(?P<yd>\d{1,2})(?!\d)\s*(?:日(?!本)|號)?)"
+    r"|(?P<md>(?<![\d/.])(?P<m>\d{1,2})\s*(?:/|月)\s*(?P<d>\d{1,2})(?![\d/])\s*(?:日(?!本)|號)?)"
     r"|(?P<odd>早一點|晚一點|早點|晚點|改天|到時|下次|明後天|每天"
+    rf"|{_WK}[一二三四五六]\s*(?:點|時)"  # 「禮拜三點」: Wednesday, or three o'clock
     rf"|(?:每|隔)個?{_WK}[一二三四五六日天]?"
     rf"|(?:\d+|[一二兩三四五六七八九十]+)個?{_WK}(?!年)(?:以後|之後|後|前)?"
     r"|(?:下下個?|下個?|上個?|這個|本)月(?:底|初|中)?|月底|月初|月中|年底|年初|明年|後年|去年|今年"
     r"|[一二三四五六七八九十]{1,3}月(?:份|底|初|中|[一二三四五六七八九十]{1,3}[日號]?)?|(?<!\d)\d{1,2}月(?:份|底|初|中)?"
     r"|(?<![\d樓])\d{1,2}[號日](?!場|館|樓|出口|線|桌|室|房|門|車|碼|遊|游)|[一二三四五六七八九十]{1,3}號(?!場|館|樓|出口|線|桌|室|房|門|車|碼))"
     r"|(?P<past>大前天|前天|昨天|(?:\d+|[一二兩三四五六七八九十]{1,3})\s*天前"
-    rf"|上上?個?{_WK}(?:[一二三四五六日天末])?)"
-    r"|(?P<rel>大後天|後天|明天|明日|今天|今日|(?P<after>\d+|[一二兩三四五六七八九十]{1,3})\s*天(?:以後|之後|後))"
+    rf"|(?<![早晚線])上上?個?{_WK}(?:[一二三四五六日天末])?)"
+    r"|(?P<rel>大後天|後天|明天|明日|今天|今日|(?P<after>[\d零〇一二兩三四五六七八九十百千幾數半][\d零〇一二兩三四五六七八九十百千幾數半多~～到至\-]*)\s*天(?:以後|之後|後))"
     rf"|(?P<wend>(?P<wendp>下個?|這個?|本)?(?:週|周)末)"
     rf"|(?P<wday>(?P<wp>下下個?|下個?|這個?|本)?{_WK}(?P<w>[一二三四五六日天]))"
     rf"|(?P<wset>(?P<wsp>下下個?|下個?|這個?|本){_WK})"
@@ -85,10 +92,16 @@ _DAYPARTS = {
 }
 _DAYPART_RE = re.compile("|".join(_DAYPARTS))
 _RANGE_GAP_RE = re.compile(r"\s*(?:-|~|～|－|–|—|到|至)\s*")
+_COUNT_AFTER_RE = re.compile(r"\s*(?:個|位|人|樓|桌|號|室|館|線|路|巷|元|塊|票|張|歲|份)")
+# what may stand between or around the new day and time without being about something else
+_FILLER_RE = re.compile(r"大約|大概|差不多|左右|那天|當天|開始|集合|見|[\s,，、:：的約在是和到至\-~～－–—()（）]")
+_CLAUSE_RE = re.compile(r"[,，。!！;；、\n]+")
 _ROOM_AFTER_RE = re.compile(r"\s*(?:樓|室|教室|大樓|號|館|棟|巷|弄|路|線|元|塊|人|桌)")
 
 _NOT_A_NAME_RE = re.compile(
     r"取消|停辦|暫停|延期|延後|提前|提早|改期|順延|線上|視訊|遠端|外帶|外送|在家|下次|改天|不|沒|別家|免|未定|待定|再說|算了"
+    r"|^[一二兩三四五六七八九十幾數半]|老地方|照舊|一樣|原定|原來|原本|確定|決定|飯前|飯後|餐前|餐後|平日|假日|包廂|自費|小時"
+    r"|過[一二兩三四五六七八九十幾]|(?:中心|店|館|餐廳|公司|教室|球場|車站|百貨|醫院|診所|學校)$"
     r"|[?？@嗎呢]|(?:了|啦|喔|囉|吧|耶|的|家)$|一點|比較|一下|如果|可能|應該|昨天|剛剛|之前|全部"
 )
 _FIELD_WORDS = frozenset({"一下", "這個", "那個", "日期", "時間", "標題", "事項", "內容", "地點"})
@@ -166,6 +179,7 @@ class Parts:
     people: People
     new_text: str
     rename_text: Optional[str]
+    dayparts: frozenset[str] = frozenset()  # 「中午的聚餐」
     stop: str = ""  # person | past | date | short: this message picks nothing
 
 
@@ -194,13 +208,16 @@ def norm(text: object) -> str:
     return re.sub(r"[^\w〔〕]+|_", "", str(text or ""))
 
 
-def _int(raw: str) -> int:
-    if raw.isdigit():
+def _int(raw: str) -> Optional[int]:
+    """12, 三, 十二, 二十, 二十五; None for anything else (「兩三」, 「一百二十」, 「3-4」)."""
+    if re.fullmatch(r"\d{1,3}", raw):
         return int(raw)
-    if "十" in raw:
-        left, _, right = raw.partition("十")
-        return (_ZH.get(left, 1) if left else 1) * 10 + (_ZH.get(right, 0) if right else 0)
-    return _ZH.get(raw, 0)
+    m = re.fullmatch(r"([一二三四五六七八九])?(十)?([一二兩三四五六七八九])?", raw)
+    if not raw or not m or (m[1] and not m[2] and m[3]):
+        return None
+    if m[2]:
+        return _ZH.get(m[1], 1) * 10 + _ZH.get(m[3], 0)
+    return _ZH[raw]
 
 
 def _monday(day: date, weeks: int) -> date:
@@ -247,7 +264,9 @@ def _token_days(m: "re.Match[str]", weekday: Optional[int], reader: Reader, *, e
             return None
         elif m["rel"]:
             word = m["rel"]
-            ahead = _int(m["after"]) if m["after"] else {"今": 0, "明": 1, "後": 2, "大": 3}[word[0]]
+            ahead = _int(m["after"].strip()) if m["after"] else {"今": 0, "明": 1, "後": 2, "大": 3}[word[0]]
+            if ahead is None:
+                return None
             days = {today + timedelta(days=ahead)}
         elif m["wend"]:
             saturday = _monday(today, _weeks(m["wendp"])) + timedelta(days=5)
@@ -261,6 +280,10 @@ def _token_days(m: "re.Match[str]", weekday: Optional[int], reader: Reader, *, e
                 days = {today + timedelta(days=ahead or 7)}
                 if not ahead and event_day is None:
                     days.add(today)  # said on that weekday: today's or next week's (D7)
+                if event_day is not None:  # 「12/12的聚餐改到週日」: this Sunday, or the one of that week?
+                    that_week = _monday(date.fromisoformat(event_day), 0) + timedelta(days=wanted)
+                    if that_week > today:
+                        days.add(that_week)  # two different days: the caller changes nothing
         else:
             monday = _monday(today, _weeks(m["wsp"]))
             days = {monday + timedelta(days=n) for n in range(7)}
@@ -305,8 +328,7 @@ def _cut_dates(text: str) -> str:
 
 
 def _cut_times(text: str, reader: Reader) -> str:
-    cut = _DAYPART_RE.sub(" ", reader.clock_re.sub(" ", text))
-    return cut
+    return _DAYPART_RE.sub(" ", reader.clock_re.sub(" ", text))
 
 
 def _strip_ends(text: str) -> str:
@@ -343,6 +365,7 @@ def _words(text: str, reader: Reader, *, ends: bool) -> tuple[str, People]:
         else:
             rest = re.sub(r"的$", "", rest)
         rest = re.sub(r"^[和跟與]*的?", "", rest)  # 「媽媽和爸爸的回診」
+        rest = re.sub(r"^(?:要去|去)(?=..)", "", rest)  # 「媽媽去看眼科」
         if len(rest) >= 2:
             return rest, people
         if source is not dated and not rest:
@@ -398,17 +421,22 @@ def _parts(mode: str, described: str, new_text: str, rename_text: Optional[str],
         stop = "date"
     elif len(raw) < 2 or raw in GENERIC:
         stop = "short"
-    return Parts(mode, phrase, days, people, new_text, rename_text, stop)
+    dayparts = frozenset() if mode == "whole" else frozenset(_DAYPART_RE.findall(_cut_dates(described)))
+    return Parts(mode, phrase, days, people, new_text, rename_text, dayparts, stop)
 
 
 def cuts(text: str, reader: Reader) -> list[Parts]:
     """The ways to read the message, best first (at most two)."""
     s = nfkc(text)
+    if len(s) > MAX_LENGTH:
+        return []
     markers = list(MARKER_RE.finditer(s))
     if not markers:
         return []
     first, last = markers[0], markers[-1]
     prefix, tail = s[: first.start()], s[first.end():]
+    if first[0].startswith("改"):
+        prefix = re.sub(r"(?:[更變]|(?<![維整裝檢])修)$", "", prefix)  # 「時間更改到」, 「修改為」
     rename = s[last.end():] if last[0] in _RENAME_MARKERS else None
 
     def after_marker() -> Parts:
@@ -422,14 +450,14 @@ def cuts(text: str, reader: Reader) -> list[Parts]:
             may_rename = at[2] in _RENAME_MARKERS or at[2] in "是為"
             parts = _parts("tail", tail[: at[0]], tail[at[1]:], tail[at[1]:] if may_rename else None, reader, prefix)
         if before.family or before.others or _says_me(prefix):  # who is talking, or whose it is: not to be guessed (D10)
-            return Parts(parts.mode, parts.phrase, parts.days, parts.people, parts.new_text, None, "person")
+            return Parts(parts.mode, parts.phrase, parts.days, parts.people, parts.new_text, None, stop="person")
         return parts
 
     head = _parts("head", prefix, tail, rename, reader)
     if len(head.phrase) < 2:
         return [after_marker()]
     out = [head]
-    if first[0] in _RESTART_MARKERS and re.search(r"[是為]", tail[1:]) or first[0] in _RESTART_MARKERS and MARKER_RE.search(tail):
+    if first[0] in _RESTART_MARKERS and (re.search(r"[是為]", tail[1:]) or MARKER_RE.search(tail)):
         out.append(after_marker())
     return out
 
@@ -450,42 +478,56 @@ def title_people(title: str, participants: Iterable[str], reader: Reader) -> Peo
     return found
 
 
-def fits_person(parts: Parts, whose: People, same_name: bool, reader: Reader) -> bool:
+def fits_person(parts: Parts, whose: People, same_name: bool, reader: Reader, named: frozenset = frozenset()) -> bool:
+    """``named``: the family members the title itself names; they come before who takes part."""
     said = parts.people
     if said.others and not said.others & whose.others:
         return False
     if said.family:
         if whose.family:
-            return bool(said.family & whose.family)
+            return said.family <= whose.family and (not named or bool(said.family & named))
         return not whose.others and not whose.everyone and same_name
     if said.everyone:
-        return whose.everyone or not whose.family
+        return whose.everyone or (not whose.family and not whose.others and same_name)
     # nobody named, only part of the title, and it is somebody else's (D6)
     return not whose.family or same_name or reader.speaker in whose.family
 
 
-def pick(parts: Parts, rows: Sequence[Mapping], reader: Reader, *, title, participants, day, same=None) -> Found:
-    """The rows the description fits.  ``title``／``participants``／``day`` read one row; ``same(core, phrase)`` is the
-    word test (a title that contains the phrase, unless the caller is stricter)."""
-    same = same or (lambda whole, phrase: phrase in whole)
+def _in_dayparts(dayparts: frozenset, title: str, clock: object) -> bool:
+    """「中午的聚餐」 is not the one at 19:00.  A word of the title itself (「下午茶」) says no time."""
+    if not re.fullmatch(r"\d{1,2}:\d{2}", str(clock or "")):
+        return True
+    hour = int(str(clock).split(":")[0])
+    return all(word in title or _DAYPARTS[word][0] <= hour < _DAYPARTS[word][1] for word in dayparts)
+
+
+def pick(parts: Parts, rows: Sequence[Mapping], reader: Reader, *, title, participants, day, clock=None) -> Found:
+    """The rows the description fits.  ``title``／``participants``／``day``／``clock`` read one row."""
     named = [(row, core(title(row), reader)) for row in rows]
-    named = [(row, whole) for row, whole in named if same(whole, parts.phrase)]
+    named = [(row, whole) for row, whole in named if parts.phrase in whole]
     if not named:
         return Found(why="no_candidate")
     if parts.days.status == "ok":
         named = [(row, whole) for row, whole in named if day(row) in parts.days.days]
         if not named:
             return Found(why="date")
+    if parts.dayparts and clock is not None:
+        named = [(row, whole) for row, whole in named if _in_dayparts(parts.dayparts, title(row), clock(row))]
+        if not named:
+            return Found(why="date")
     kept = []
     for row, whole in named:
         whose = title_people(title(row), participants(row), reader)
-        if fits_person(parts, whose, whole == parts.phrase, reader):
+        in_title = frozenset(reader.people(norm(nfkc(title(row)))).family)
+        if fits_person(parts, whose, whole == parts.phrase, reader, in_title):
             kept.append((row, whose))
     if not kept:
         return Found(why="person")
     if len(kept) > 1 and parts.people.family:
         theirs = [(row, whose) for row, whose in kept if whose.family & parts.people.family]
         kept = theirs or kept
+    if len(kept) > 1 and parts.people.everyone:
+        kept = [(row, whose) for row, whose in kept if whose.everyone] or kept
     return Found(rows=tuple(row for row, _whose in kept))
 
 
@@ -500,24 +542,86 @@ def same_task(whole: str, phrase: str) -> bool:
 # ── what it becomes ──────────────────────────────────────────────────────────
 
 
+def _value_text(text: str, reader: Reader) -> Optional[str]:
+    """The stretch that holds the new day and time, or None when something else is mixed in.
+
+    「晚上8點，明天記得帶禮物」, 「明天，聚餐改到晚上8點」 and 「3點 還有明天倒垃圾」 each hold a second day or time that
+    is about another thing.  So: days, times and filler words only, from the first one to the last one."""
+
+    def spans(clause: str) -> list[tuple[int, int]]:
+        found = [(start, end) for start, end, _m, _w in _date_tokens(clause)]
+        blank = list(clause)
+        for start, end in found:
+            blank[start:end] = " " * (end - start)
+        rest = "".join(blank)
+        found += [m.span() for m in reader.clock_re.finditer(rest)]
+        found += [m.span() for m in _DAYPART_RE.finditer(rest)]
+        return sorted(found)
+
+    def only_filler(piece: str) -> bool:
+        return not _FILLER_RE.sub("", piece)
+
+    kept = ""
+    closed = False
+    for clause in _CLAUSE_RE.split(text):
+        if not clause.strip():
+            continue
+        if MARKER_RE.search(clause):
+            return None
+        found = spans(clause)
+        if not found:
+            closed = closed or bool(kept)
+            continue
+        if kept and (closed or not only_filler(clause[: found[0][0]]) or not only_filler(clause[max(e for _s, e in found):])):
+            return None
+        end = 0
+        for start, stop in found:
+            if end and start > end and not only_filler(clause[end:start]):
+                return None
+            end = max(end, stop)
+        after = clause[end:]
+        if re.match(r"\s*(?:-|~|～|到|至)\s*\d", after):
+            return None  # 「6/1-3」
+        closed = not only_filler(after)
+        kept += " " + clause
+    return kept
+
+
+def _said_with(word: str, hour: int) -> bool:
+    low, high = _DAYPARTS[word]
+    return low <= hour < high or (word == "下午" and hour == high)  # 「下午7點」 is said
+
+
 def _read_clock(text: str, reader: Reader) -> tuple[str, Optional[str]]:
     """(none | ok | bad, HH:MM).  Two different times are bad unless they are one range."""
     spans = []
     for m in reader.clock_re.finditer(text):
         token = m[0].strip()
-        if _ROOM_AFTER_RE.match(text, m.end()):
-            continue
-        if re.fullmatch(r"\d{3}", token):
-            continue  # 「改在101」: three bare digits are a room
+        if re.search(r"[點時:：]", token):
+            count = re.fullmatch(r"(.*[點時])\s*(?:\d{1,2}|[零〇一二兩三四五六七八九十]{1,3})", token)
+            if count and _COUNT_AFTER_RE.match(text, m.end()):
+                token = count[1]  # 「8點 10個人」, 「7點 2樓」
+        elif _ROOM_AFTER_RE.match(text, m.end()) or re.fullmatch(r"\d{3}", token):
+            continue  # 「改在101」: bare digits are a room
         spans.append((m.start(), m.end(), token))
+    parts = set(_DAYPART_RE.findall(text))
     if not spans:
         return "none", None
-    read = [reader.parse_clock(token) for _s, _e, token in spans]
-    if read[0] is None:
+    read = []
+    for _start, _end, token in spans:
+        own = _DAYPART_RE.search(token)
+        if own is None and len(parts) > 1:
+            return "bad", None
+        word = own[0] if own else next(iter(parts), None)  # 「下午大約3點」, 「8點晚上」, 「7點到晚上9點」
+        value = reader.parse_clock(token if own or not word else word + token)
+        if value is None or (word and not _said_with(word, int(value[:2]))):
+            return "bad", None
+        read.append(value)
+    if parts - {m[0] for _s, _e, token in spans for m in _DAYPART_RE.finditer(token)} and len(parts) > 1:
         return "bad", None
-    if len(spans) > 1 and any(value != read[0] for value in read[1:]):
+    if any(value != read[0] for value in read[1:]):
         gap = text[spans[0][1]: spans[1][0]]
-        if len(spans) != 2 or not _RANGE_GAP_RE.fullmatch(gap):
+        if len(spans) != 2 or not _RANGE_GAP_RE.fullmatch(gap) or read[1] <= read[0]:
             return "bad", None
     return "ok", read[0]
 
@@ -541,21 +645,25 @@ def _new_title(parts: Parts, title: str, reader: Reader) -> Optional[str]:
 
 def new_value(parts: Parts, *, title: str, day: str, clock: Optional[str], reader: Reader, now: datetime) -> NewValue:
     """The new day, time or name; anything in it that cannot be read leaves the whole thing alone."""
-    text = parts.new_text
     whole = parts.mode == "whole"  # one stretch both describes and changes: its day says which one
+    text = parts.new_text if whole else _value_text(parts.new_text, reader)
+    if text is None:
+        return NewValue("bad")
+    if not re.fullmatch(r"\d{2}:\d{2}", str(clock or "")):
+        clock = None
     days = Days("none") if whole else read_days(text, reader, event_day=day)
     if days.status == "past":
         return NewValue("past")
-    if days.status == "bad" or (days.status == "ok" and len(days.days) != 1) or (not whole and _FESTIVAL_RE.search(text)):
+    if days.status == "bad" or (days.status == "ok" and len(days.days) != 1) or (not whole and _FESTIVAL_RE.search(parts.new_text)):
         return NewValue("bad")
     timed = _cut_dates(text)
     clock_status, new_clock = _read_clock(timed, reader)
     if clock_status == "bad":
         return NewValue("bad")
     part = _DAYPART_RE.search(timed)
-    if clock_status == "none" and part and clock:  # 「改到明天下午」 for something at 10:00
+    if clock_status == "none" and part:  # 「改到明天下午」 for something at 10:00, or at no time at all
         low, high = _DAYPARTS[part[0]]
-        if not low <= int(clock[:2]) < high:
+        if not clock or not low <= int(clock[:2]) < high:
             return NewValue("bad")
     new_day = None
     if days.status == "ok":
@@ -570,6 +678,8 @@ def new_value(parts: Parts, *, title: str, day: str, clock: Optional[str], reade
     if new_day is None and new_clock is None:
         name = _new_title(parts, title, reader)
         return NewValue("ok", title=name) if name else NewValue("none")
+    if (new_day or day) < now.date().isoformat():
+        return NewValue("past")
     at = new_clock or clock
     if at and datetime.fromisoformat(f"{new_day or day}T{at}").replace(tzinfo=now.tzinfo) < now:
         return NewValue("past")

@@ -17,8 +17,8 @@ LINE → FastAPI webhook → Gemini → LINE
 
 from __future__ import annotations
 
-import dataclasses
 import asyncio
+import dataclasses
 import json as _json
 import fcntl
 import hashlib
@@ -6621,6 +6621,7 @@ def _find_calendar_correction_event(group_id: str, parts, reader):
         title=lambda row: row.get("title") or "",
         participants=lambda row: line_mentions.parse_participants(row.get("participants")),
         day=lambda row: date.fromisoformat(str(row["event_date"])),
+        clock=lambda row: row.get("event_time"),
     )
 
 
@@ -6641,7 +6642,7 @@ def _find_calendar_correction_reminder(group_id: str, parts, reader):
         title=lambda row: row["action"],
         participants=reminder_overview.shown_people,
         day=lambda row: datetime.fromtimestamp(row["remind_at"], ZoneInfo("Asia/Taipei")).date(),
-        same=lambda whole, phrase: phrase in whole,
+        clock=lambda row: f"{datetime.fromtimestamp(row['remind_at'], ZoneInfo('Asia/Taipei')):%H:%M}",
     )
 
 
@@ -6664,11 +6665,15 @@ def _plain_reminder_is_safe_to_move(row: dict, group_id: str, parts, reader) -> 
 
 
 _CORRECTION_QUOTE_HINT = "請引用那則行程提醒再說一次。"
+_CORRECTION_FAILED = "有收到更正，但這次沒有更改，請稍後再試，或引用那則行程提醒再說一次。"
 _CORRECTION_REPLIES = {
-    "error": "有收到更正，但這次沒有更改，請稍後再試，或引用那則行程提醒再說一次。",
-    "unavailable": "有收到更正，但這次沒有更改，請稍後再試，或引用那則行程提醒再說一次。",
+    "error": _CORRECTION_FAILED,
+    "unavailable": _CORRECTION_FAILED,
     "busy": "這筆提醒正在推送中，為避免送出舊內容，目前沒有變更。\n請稍後再更正。",
     "unchanged": "這筆行程與提醒已是相同內容，沒有重複更新。",
+    "terminal": "有收到更正，但這筆行程的提醒已經送出或結束，這次沒有更改。",
+    "conflict": "有收到更正，但改完會和另一筆行程重複，這次沒有更改。",
+    "mirror": "有收到更正，但這筆行程的提醒對不起來，這次沒有更改。",
     "nothing_to_change": "有收到更正，但看不出要改成哪一天、幾點或什麼名稱，這次沒有更改。\n" + _CORRECTION_QUOTE_HINT,
     "past": "有收到更正，但新的日期或時間已經過了，這次沒有更改。\n" + _CORRECTION_QUOTE_HINT,
     "far": "有收到更正，但新的日期太遠，這次沒有更改。\n請寫上年份，或引用那則行程提醒再說一次。",
@@ -6688,30 +6693,36 @@ def _calendar_correction_choices(rows, today) -> str:
         shown_day = f"{day.month}/{day.day}" if day.year == today.year else f"{day.year}/{day.month}/{day.day}"
         title = re.sub(r"\s+", " ", calendar_db.event_shown_title(row)).strip()[:30]
         lines.append(f"• {shown_day} {row.get('event_time') or ''} {title}".replace("  ", " "))
+    if len(rows) > len(lines):
+        lines.append(f"• 還有 {len(rows) - len(lines)} 筆")
     reply = (
         "有收到更正，但對到不只一個行程，這次沒有更改：\n" + "\n".join(lines)
         + "\n請引用要改的那則行程提醒，或寫上日期再說一次。"
     )
-    return reply if _reschedule_receipt_displayable(reply) else _CORRECTION_REPLIES["ambiguous"]
+    # A plain string is checked as a "reply" when it goes out, not as a receipt: ask the same question here,
+    # or the whole answer would be dropped and the titles logged.
+    return reply if _reschedule_receipt_displayable(reply, source="reply") else _CORRECTION_REPLIES["ambiguous"]
 
 
 def _correct_event_from_text(group_id: str, row: dict, value) -> tuple[str, str]:
     import calendar_db
 
-    new_date = value.day or str(row["event_date"])
     # 改名只換名稱：參加人和要 @ 的人照原本的（不照新名稱重建）
     keep = {"keep_participants": True} if value.title else {}
     try:
         result = calendar_db.correct_event_and_reminder_by_id(
-            group_id, str(row["event_id"]), new_date=new_date, new_time=value.clock, new_title=value.title, **keep
+            group_id, str(row["event_id"]), new_date=value.day, new_time=value.clock, new_title=value.title, **keep
         )
         status = str(result.get("status") or "unavailable")
     except Exception as exc:
         logger.warning("calendar correction write failed error_type=%s", type(exc).__name__)
         status = "unavailable"
     if status != "updated":
-        return status, _CORRECTION_REPLIES.get(status, _CORRECTION_REPLIES["unavailable"])
-    when = f"{new_date} {value.clock or ''}".strip()
+        # the writer's "ambiguous" is about the event's reminders, not about which event was meant
+        key = "mirror" if status in {"ambiguous", "mirror_missing"} else status
+        return status, _CORRECTION_REPLIES.get(key, _CORRECTION_REPLIES["unavailable"])
+    saved = result.get("event") or {**row, "event_date": value.day or row["event_date"]}
+    when = f"{saved.get('event_date')} {saved.get('event_time') or value.clock or ''}".strip()
     return status, f"已更正：{when} {value.title or row.get('title') or ''}\n行事曆已更新、提醒已同步更新 1 筆"
 
 
@@ -6767,24 +6778,37 @@ def _calendar_correction_answer(event: MessageEvent, group_id: str, text: str, c
         return "replayed", "", reply, ref
     now, sent, stale = _calendar_correction_now(event)
     reader = _calendar_correction_reader(event, sent.date(), stale)
-    parts, found, why = None, cc.Found(), "short"
-    for parts in cc.cuts(text, reader):
-        why = parts.stop
-        if why:
-            if why == "person":
-                break  # 「我媽的…」「媽媽更正：…」：整則停，不換另一種切法（D10）
+    readings, parts, found, why = [], None, cc.Found(), "short"
+    for reading in cc.cuts(text, reader):
+        if reading.stop:
+            if reading.stop == "person":  # 「我媽的…」「媽媽更正：…」：整則停，不換另一種切法（D10）
+                readings, parts, why = [], reading, "person"
+                break
+            if not readings:
+                parts, why = reading, reading.stop
             continue
-        found = _find_calendar_correction_event(group_id, parts, reader)
-        why = found.why
-        if found.rows:
+        result = _find_calendar_correction_event(group_id, reading, reader)
+        if not readings:
+            parts, why = reading, result.why
+        readings.append((reading, result.why))
+        if result.rows:
+            parts, found = reading, result
             break
     kind = "event"
-    if parts is not None and not parts.stop and not found.rows:
-        plain = _find_calendar_correction_reminder(group_id, parts, reader)
-        if plain.rows:
-            found, kind = plain, "plain"
-            if len(plain.rows) > 1 or not _plain_reminder_is_safe_to_move(plain.rows[0], group_id, parts, reader):
+    if not found.rows:
+        for reading, event_why in readings:
+            plain = _find_calendar_correction_reminder(group_id, reading, reader)
+            if not plain.rows:
+                continue
+            found, kind, parts = plain, "plain", reading
+            # event_why "date"：同名的活動在別天。重送同一則時活動剛被改走，也是這個樣子，所以不改提醒。
+            if (
+                event_why == "date"
+                or len(plain.rows) > 1
+                or not _plain_reminder_is_safe_to_move(plain.rows[0], group_id, reading, reader)
+            ):
                 return "plain_guarded", "plain", _CORRECTION_REPLIES["plain_guarded"], None
+            break
     if not found.rows:
         if why == "person":
             return "not_found", why, _CORRECTION_REPLIES["person"], None
@@ -6807,6 +6831,8 @@ def _calendar_correction_answer(event: MessageEvent, group_id: str, text: str, c
     else:
         old = datetime.fromtimestamp(int(row["remind_at"]), ZoneInfo("Asia/Taipei"))
         title, day, clock = row["action"], old.date().isoformat(), f"{old:%H:%M}"
+    if kind == "plain":  # 「吃藥改成飯後」：一般提醒只改日期時間，不改事項
+        parts = dataclasses.replace(parts, rename_text=None)
     value = cc.new_value(parts, title=title, day=day, clock=clock, reader=reader, now=now)
     if value.status != "ok":
         reply = _CORRECTION_REPLIES[value.status if value.status in {"past", "far"} else "nothing_to_change"]
@@ -8077,7 +8103,7 @@ def _reschedule_replay_reply(group_id: str, logged: dict) -> tuple[str, dict | N
         return fallback
 
 
-def _reschedule_receipt_displayable(receipt: str) -> bool:
+def _reschedule_receipt_displayable(receipt: str, *, source: str = "reply_receipt") -> bool:
     """A receipt the outbound gates would drop, rewrite or truncate cannot
     confirm a write.  Same checks as _prepare_outbound_text and _reply's
     status/length gates, without their preview logging (the receipt carries
@@ -8091,7 +8117,7 @@ def _reschedule_receipt_displayable(receipt: str) -> bool:
     # 2026-12-23（事後審查 BP3）：呼叫端傳進來的都是回條（AllowsMemberMention），`_reply` 照家人文字
     # （reply_receipt）檢查它；這裡用同一個來源，含「最新資料」的家人提醒才改得了期。
     result = output_validator.validate_outbound_text(
-        receipt, family_text=output_validator.is_family_text_source("reply_receipt")
+        receipt, family_text=output_validator.is_family_text_source(source)
     )
     return bool(result.ok) and result.text == receipt
 

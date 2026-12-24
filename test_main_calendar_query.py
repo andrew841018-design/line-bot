@@ -7016,11 +7016,15 @@ def test_plain_calendar_correction_updates_event_and_reminder(monkeypatch):
     )
     monkeypatch.setattr(
         main.memory,
-        "list_pending_reminders",
-        lambda gid: [
+        "list_pending_reminders_full",
+        lambda gid, **_kw: [
             {
                 "reminder_id": 7,
                 "group_id": gid,
+                "source_kind": None,
+                "source_ref": None,
+                "mention_aliases": None,
+                "user_id": "U1",
                 "action": "全家打球",
                 "remind_at": int(old_dt.timestamp()),
                 "source_text": "明天4點全家打球",
@@ -7059,7 +7063,7 @@ def test_plain_calendar_correction_updates_event_and_reminder(monkeypatch):
 
     main._handle_text_message(FakeEvent(), "G1")
 
-    assert event_updates == [("e-ball", target_date, "16:00", None)]
+    assert event_updates == [("e-ball", None, "16:00", None)]
     assert reminder_updates == []
     assert replies
     assert "已更正" in replies[0]
@@ -7094,6 +7098,7 @@ def test_calendar_correction_for_a_day_the_event_is_not_on_changes_nothing(monke
         "participants": "[]",
         "status": "active",
     }
+    replies: list[str] = []
     event_updates: list[tuple[str, str, str | None, str | None]] = []
     reminder_updates: list[tuple[int, int, str | None, str | None]] = []
 
@@ -7120,11 +7125,15 @@ def test_calendar_correction_for_a_day_the_event_is_not_on_changes_nothing(monke
     )
     monkeypatch.setattr(
         main.memory,
-        "list_pending_reminders",
-        lambda gid: [
+        "list_pending_reminders_full",
+        lambda gid, **_kw: [
             {
                 "reminder_id": 7,
                 "group_id": gid,
+                "source_kind": None,
+                "source_ref": None,
+                "mention_aliases": None,
+                "user_id": "U1",
                 "action": "全家打球",
                 "remind_at": int(old_dt.timestamp()),
                 "source_text": "明天4點全家打球",
@@ -7139,7 +7148,7 @@ def test_calendar_correction_for_a_day_the_event_is_not_on_changes_nothing(monke
     )
     monkeypatch.setattr(main.memory, "append_turn", lambda *a, **k: None)
     monkeypatch.setattr(main.burst_filter, "cancel_burst", lambda gid: None)
-    monkeypatch.setattr(main, "_reply", lambda *a, **k: None)
+    monkeypatch.setattr(main, "_reply", lambda _token, text, **_kw: replies.append(text))
 
     class FakeSource:
         user_id = "U1"
@@ -7158,6 +7167,7 @@ def test_calendar_correction_for_a_day_the_event_is_not_on_changes_nothing(monke
     assert parsed_target_date != existing_event_date
     assert event_updates == []  # 「明天羽球」 is not today's (Andrew 2026-11-20, D2)
     assert reminder_updates == []
+    assert len(replies) == 1 and "找不到" in replies[0]
 
 
 def test_calendar_content_only_correction_updates_titles(monkeypatch):
@@ -7207,11 +7217,15 @@ def test_calendar_content_only_correction_updates_titles(monkeypatch):
     )
     monkeypatch.setattr(
         main.memory,
-        "list_pending_reminders",
-        lambda gid: [
+        "list_pending_reminders_full",
+        lambda gid, **_kw: [
             {
                 "reminder_id": 7,
                 "group_id": gid,
+                "source_kind": None,
+                "source_ref": None,
+                "mention_aliases": None,
+                "user_id": "U1",
                 "action": "全家打球",
                 "remind_at": int(old_dt.timestamp()),
                 "source_text": "後天全家打球",
@@ -7233,5 +7247,5 @@ def test_calendar_content_only_correction_updates_titles(monkeypatch):
 
     assert main._try_handle_calendar_correction(FakeEvent(), "G1", "打球更正為羽球")
 
-    assert event_updates == [("e-ball", event_date, None, "全家羽球")]
+    assert event_updates == [("e-ball", None, None, "全家羽球")]
     assert reminder_updates == []
