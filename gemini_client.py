@@ -2464,6 +2464,11 @@ def extract_reminder(text: str, today_iso: str | None = None) -> dict | None:
         return None
     if reminder_intent.is_obvious_noncommittal_source(text):
         return None
+    # 2026-12-24：像轉貼詐騙通知的訊息不叫模型（明說要提醒的也不建，main 會先回固定句）。
+    # getattr：reminder_intent 只部署一半、還沒有這個函式時照舊，不能變成例外（呼叫端會當成模型不可用而排隊）。
+    scam_check = getattr(reminder_intent, "is_scam_notice", None)
+    if scam_check is not None and scam_check(text, via="precheck"):
+        return None
 
     if today_iso is None:
         today_iso = datetime.now().strftime("%Y-%m-%d %A")

@@ -194,14 +194,72 @@ def _has_independent_committed_fragment(source: str, action: str) -> bool:
     return False
 
 
+# 2026-12-24 (Andrew): a message that looks like a forwarded scam notice never becomes a reminder, asked
+# for or not.  scam_notice decides what one looks like; every path that builds from a message refuses it
+# (main's handler, should_reject below, the two models' prechecks, the follow-up source check).  An error
+# reads as "not a scam", logged with the error type only, never the message.
+_SCAM_NOTICE_MODULE: object = None  # the module once imported; False after a failed import
+
+
+def _scam_log(level: str, message: str, *args: object) -> None:
+    import logging
+
+    getattr(logging.getLogger(__name__), level)(message, *args)
+
+
+def _scam_failed(exc: Exception) -> None:
+    _scam_log("warning", "scam-like notice check failed error_type=%s", type(exc).__name__)
+
+
+def _scam_notice_module():
+    """scam_notice, imported once; a failed import is logged once and remembered (r3 seat 2 N3)."""
+    global _SCAM_NOTICE_MODULE
+    if _SCAM_NOTICE_MODULE is None:
+        try:
+            import scam_notice
+
+            _SCAM_NOTICE_MODULE = scam_notice
+        except Exception as exc:
+            _SCAM_NOTICE_MODULE = False
+            _scam_failed(exc)
+    return _SCAM_NOTICE_MODULE or None
+
+
+def is_scam_notice(source_text: object, via: str = "source") -> bool:
+    """Whether the message looks like a forwarded scam notice, asked about or not.  Fails open (False).
+
+    Logged once per check, at INFO; via=candidate (should_reject, once per candidate) at DEBUG.
+    """
+
+    module = _scam_notice_module()
+    if module is None:
+        return False
+    try:
+        found = bool(module.looks_like_scam_notice(source_text))
+    except Exception as exc:
+        _scam_failed(exc)
+        return False
+    if found:
+        _scam_log("debug" if via == "candidate" else "info", "scam-like notice gated via=%s", via)
+    return found
+
+
 def should_reject_reminder_candidate(source_text: object, action: object) -> bool:
-    """Reject questions/availability without suppressing explicit reminder requests."""
+    """Reject questions/availability without suppressing explicit reminder requests.
+
+    A scam-looking source is always rejected, explicit or not (Andrew 2026-12-24), for every caller
+    (reminders, calendar, regex, schedule lists, the queue, TODO).
+    """
 
     source = _normalize_source(source_text)
     candidate = normalize_text(action)
     if has_internal_prompt_artifact(source) or has_internal_prompt_artifact(candidate):
         return True
     if _NEGATED_CREATE_RE.search(source):
+        return True
+    # source_text as written: the detection reads line by line, and main's gate reads the same text
+    # before the explicit check: a notice's own 「提醒事項：」 must not wave it through
+    if is_scam_notice(source_text, via="candidate"):
         return True
     if _EXPLICIT_CREATE_RE.search(source):
         return False

@@ -398,6 +398,9 @@ def try_extract(text: str, today_iso: str) -> Outcome:
             return Outcome("unusable", reason="off")
         if not text or len(text) > 500 or reminder_intent.is_obvious_noncommittal_source(text):
             return Outcome("unusable", reason="precheck")
+        # A scam-looking notice: Gemini's identical precheck drops it too.
+        if reminder_intent.is_scam_notice(text, via="precheck"):
+            return Outcome("unusable", reason="scam")
         # A message that closes or opens our delimiter goes to Gemini (P2 I-2).
         lowered = _norm(text).casefold()
         if "<message" in lowered or "</message" in lowered:

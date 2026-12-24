@@ -70,6 +70,11 @@ def source_is_safe(text: str) -> bool:
         and not _UNCOMMITTED.search(text)
         and not reminder_intent.is_obvious_noncommittal_source(text)
         and not is_creation_followup(text)
+        # 2026-12-24: a quoted scam notice would become the reminder's text (Andrew: never).
+        # getattr: this module loads late, and may meet an older reminder_intent already in memory.
+        and not getattr(reminder_intent, "is_scam_notice", lambda *_a, **_k: False)(
+            text, via="followup"
+        )
     )
 
 

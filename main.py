@@ -8669,7 +8669,10 @@ def _handle_text_message(
 
     # 使用者更正既有行程/提醒時，必須即時回覆並同步改 events + reminders。
     # 放在 auto-capture / reminder extraction 前，避免更正句被誤當成新提醒。
-    if _try_handle_calendar_correction(event, group_id, text):
+    # A forwarded notice's own 「已取消」「改到」 never touches the family calendar (2026-12-24).
+    if not _scam_notice_check(text, "correction") and _try_handle_calendar_correction(
+        event, group_id, text
+    ):
         return
 
     # Read-only deterministic queries must run before automatic event/reminder
@@ -8745,8 +8748,11 @@ def _handle_text_message(
         or bool(schedule_list_items)
         or reported_reminder_statement
     )
+    # 2026-12-24: a scam-looking message goes to the reminder path even when it reads as reported
+    # speech (a pasted notice before 「咪寶提醒我…」 does): _maybe_extract_reminder writes nothing
+    # and may answer with the fixed reply.
     skip_reminder_extraction = (
-        reported_reminder_statement
+        (reported_reminder_statement and not _scam_notice_check(text, "route"))
         or (non_schedule_question and not explicit_reminder_creation)
     )
 
@@ -14603,11 +14609,13 @@ def _record_silent_burst(
     message_ids: list[str] | None = None,
 ) -> None:
     """Keep the conversation and capture side effects when the bot stays quiet."""
+    calendar_text = _burst_text_without_notices(group_id, combined_text, message_ids)
     _remember_silent_turn(
         group_id,
         _labelled_burst_turn(group_id, combined_text, message_ids),
-        combined_text,
-        capture_calendar=not _burst_message_owned_by_reminder(group_id, message_ids),
+        calendar_text,
+        capture_calendar=bool(calendar_text)
+        and not _burst_message_owned_by_reminder(group_id, message_ids),
         labelled=True,
     )
 
@@ -15188,6 +15196,31 @@ def _burst_message_owned_by_reminder(
     return False
 
 
+def _burst_text_without_notices(
+    group_id: str, combined_text: str, message_ids: list[str] | tuple[str, ...] | None
+) -> str:
+    """The burst's text for the calendar, without scam-looking notices; "" when nothing is left.
+
+    One forwarded notice must not cost the others in the burst their calendar changes, so each
+    message is read as typed (no quoted original, no frame) and only the notices are left out.  What
+    is left is read once more: a notice can be split over two messages.  Never raises.
+    """
+    try:
+        typed = [
+            str((memory.get_raw_message(group_id, str(message_id)) or (None, ""))[1] or "").strip()
+            for message_id in message_ids or ()
+            if message_id
+        ]
+    except Exception as exc:
+        logger.warning("burst messages not read back error_type=%s", type(exc).__name__)
+        typed = []
+    kept = [text for text in typed if text and not _scam_notice_check(text, "burst-message")]
+    if len(kept) == sum(map(bool, typed)) and not _scam_notice_check(combined_text, "burst"):
+        return combined_text
+    left = "\n".join(kept)
+    return "" if _scam_notice_check(left, "burst") else left
+
+
 def _burst_capture_calendar_event(
     group_id: str,
     combined_text: str,
@@ -15195,6 +15228,9 @@ def _burst_capture_calendar_event(
 ) -> None:
     if _burst_message_owned_by_reminder(group_id, message_ids):
         logger.info("burst calendar capture skipped: reminder-owned message group=%s", group_id)
+        return
+    combined_text = _burst_text_without_notices(group_id, combined_text, message_ids)
+    if not combined_text:
         return
     _maybe_capture_calendar_event(group_id, combined_text, message_id="")
 
@@ -15272,6 +15308,10 @@ def _capture_calendar_event_now(
 
     ``allow_model`` is True only on the background calendar worker.
     """
+    # A scam-looking notice neither adds, moves nor cancels an event (2026-12-24).  A burst comes
+    # here through _burst_text_without_notices.
+    if _scam_notice_check(combined_text, "calendar"):
+        return
     # Every caller, including direct explicit/burst reply paths, must share the
     # same reminder no-write boundary. Otherwise a suppressed reminder phrase
     # can still create a mirror calendar event after the reply is generated.
@@ -21162,7 +21202,9 @@ def _drain_pending_reminders(
             )
         if local_result is None and contextual_plan is None and local_only:
             continue
-        if _should_suppress_reminder_write(str(row.get("text") or "")):
+        if _should_suppress_reminder_write(
+            str(row.get("text") or "")
+        ) or _scam_notice_check(str(row.get("text") or ""), "drain"):
             pending_id = int(row["pending_id"])
             rejected_claim = memory.claim_pending_reminder(pending_id)
             if rejected_claim:
@@ -21686,6 +21728,12 @@ _REMINDER_UNCONFIRMED_REPLY = (
 _REMINDER_DATE_FORMAT_REPLY = (
     "尚未新增：看不懂這個日期，請寫成「10/23 下午3點 看牙醫」這樣的格式。"
 )
+# A reminder request in the same message as a forwarded scam notice: nothing is written, so a reminder
+# never carries the notice's text, number or link (Andrew 2026-12-24).
+_SCAM_NOTICE_NOT_WRITTEN_REPLY = (
+    "尚未新增提醒：這則訊息裡有轉貼的通知。要提醒的話，請另外傳一則，只寫自己的事和時間，"
+    "例如「提醒我明天晚上 9 點打給銀行確認」，不要附通知上的電話或網址。"
+)
 # Date or time words the cheap date hint does not know: with one of these the
 # user did write a date, so the no-date exit shows the format instead.
 _REMINDER_UNREAD_DATE_RE = re.compile(
@@ -21896,6 +21944,52 @@ def _claude_reminder_answer(text: str):
         return None
 
 
+def _scam_notice_check(text: str, via: str) -> bool:
+    """reminder_intent.is_scam_notice; False when it is missing or fails (fail-open, 2026-11-20)."""
+    try:
+        return bool(reminder_intent.is_scam_notice(text, via=via))
+    except Exception as exc:
+        logger.warning("scam notice check failed error_type=%s", type(exc).__name__)
+        return False
+
+
+_OWN_WORDS_RE = re.compile(
+    r"我(?!們|司|行(?!程)|的(?:帳戶|帳號|訂單|服務|會員))|咪寶|米堡|mibao", re.IGNORECASE
+)
+_REMIND_KIN_RE = re.compile(
+    r"提醒\s*(?:一下)?\s*(?:爸|媽|阿公|阿嬤|阿媽|奶奶|爺爺|外公|外婆|阿姨|叔叔|舅|姑|伯"
+    r"|哥|姊|姐|弟|妹|老公|老婆|全家|大家)"
+)
+# A notice's own line (「溫馨提醒大家：…點擊連結」), or a warning about it (「提醒媽媽不要點」).
+_NOT_A_REQUEST_RE = re.compile(
+    r"您|可以|建議|用戶|親愛的客戶|【|點擊|點選|連結|網址|詐騙|小心|當心"
+    r"|(?:不要|別|勿)(?:再|去|亂|隨便)?(?:點|按|理|信|接|回|加|匯|轉|上當|受騙)"
+)
+
+
+def _family_asks_reminder(line: str, user_id: str, addressed: bool) -> bool:
+    """Whether one line beside a scam-looking notice is a family member asking for a reminder.
+
+    A notice says 「可以設定提醒」 too, so the line needs 我 or 咪寶; or, with a date and nothing a
+    notice or a warning says, 「提醒媽…」 or an explicit request in a message said to 咪寶.
+    """
+    line = re.sub(r"https?://\S+", " ", line)
+    if _OWN_WORDS_RE.search(line):
+        return _has_explicit_reminder_creation_intent(line) or any(
+            parse(line, user_id) is not None
+            for parse in (
+                _explicit_range_reminder_result,
+                _explicit_month_reminder_result,
+                _explicit_single_reminder_result,
+            )
+        )
+    if _NOT_A_REQUEST_RE.search(line) or not _has_reminder_date_hint(line):
+        return False
+    return bool(_REMIND_KIN_RE.search(line)) or (
+        addressed and _has_explicit_reminder_creation_intent(line)
+    )
+
+
 def _maybe_extract_reminder(
     text: str,
     group_id: str,
@@ -21929,9 +22023,19 @@ def _maybe_extract_reminder(
     to someone else, not said to 咪寶) ends as production did: None, and a
     passive candidate is queued as above (GP1 r3 #1).  Writes and receipts
     do not depend on who it was said to.
+
+    A message that looks like a forwarded scam notice never writes anything,
+    asked for or not (Andrew 2026-12-24).  When one of its lines is a family
+    member asking for a reminder (``_family_asks_reminder``), the fixed reply
+    asks for a separate message; otherwise None (routing goes on).
     """
     if not text or len(text) > 500:
         return None
+    # Before the local parsers: they trust any 「提醒我」, even one inside the pasted notice.
+    # The detection fails open (today's path).
+    if _scam_notice_check(text, "handler"):
+        asked = any(_family_asks_reminder(line, user_id, bool(addressed)) for line in text.splitlines())
+        return _SCAM_NOTICE_NOT_WRITTEN_REPLY if asked else None
     explicit_reminder_creation = _has_explicit_reminder_creation_intent(text)
     request_to_bot = explicit_reminder_creation and _is_reminder_request_to_bot(
         text, addressed
