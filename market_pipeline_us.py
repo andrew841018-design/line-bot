@@ -30,6 +30,9 @@ Andrew 2026-10-17 要一張「目前市場狀況」的盤勢卡（VOO／QQQ／SO
   CBOE 寫 15:59:59），Nasdaq 正式列到了直接覆蓋（守門只比同一來源，§18.7；2026-10-23 以前要被擋才寫，從沒觸發）。
 - 臨時休市要有獨立證據才寫暫定覆寫（§18.3）：market-info 說今天不是交易日或 previous／next 跳過某個預期
   交易日；或 D 晚上 20:00（美東）之後 CBOE 的 SPY、QQQ 最後成交日都還是 D 的前一交易日。只有 Nasdaq 缺列不算。
+- 美債（us.ust，與 us.infl.be 的名目、實質；2026-11-13）：財政部的檔晚上架時「還沒公布」一路等到下一個 D（前 4 次每小時、
+  之後每 3 小時，UST_RETRY_S／UST_MAX_NOT_YET）；D 是債市休市日（market_calendar.BOND_ONLY_HOLIDAYS：哥倫布日、退伍軍人節）時
+  等的是前一個債市交易日，已經有就算做完。
 - 「還沒公布」呼叫 `obs_not_yet`、任務回 "not_yet"（不算失敗）；抓不到、解析不了記 `obs_checked(kind)`，
   全部失敗才把第一個錯誤丟回框架（框架記 kind、退避），部分成功回 "partial"。帳本說額度不夠（budget）
   不算失敗。`ctx.ledger` 交給每一次抓取；每檔、每批之間看 `ctx.should_stop()`（含這個任務的時間預算）。
@@ -50,7 +53,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field, fields, is_dataclass
 from datetime import date, datetime, time as dtime, timedelta, timezone
-from typing import Any, Callable, Iterable, Optional, Sequence
+from typing import Any, Callable, Iterable, Optional, Sequence, Union
 from zoneinfo import ZoneInfo
 
 import market_calc
@@ -361,6 +364,13 @@ def _batch_due(ctx: Any, key: str, period: Optional[str], items: Sequence[str], 
     return any(_actionable(state, item, float(ctx.now), max_fails, max_not_yet) for item in items)
 
 
+def _retry_after(retry: Union[float, Sequence[float]], count: int) -> float:
+    """第 count 次「還沒公布」之後多久再看：一個數字＝每次一樣；一串＝第 n 次用第 n 個、超過的沿用最後一個（要有至少一個值）。"""
+    if isinstance(retry, (int, float)):
+        return float(retry)
+    return float(retry[min(count, len(retry)) - 1])
+
+
 def _run_batch(
     ctx: Any,
     key: str,
@@ -371,12 +381,13 @@ def _run_batch(
     obs_for: Callable[[str], Optional[str]] = lambda _item: None,
     max_fails: int = 3,
     max_not_yet: int = 4,
-    not_yet_retry_s: float = 3600.0,
+    not_yet_retry_s: Union[float, Sequence[float]] = 3600.0,
 ) -> Optional[str]:
     """依序處理這個期間還沒完成的項目。`one(item)` 回 "done" 或 "not_yet"，失敗就丟例外。
 
     主機被擋／帳本不夠（blocked、rate_limited、cooldown、budget）→ 這批停下、不算該項的失敗次數；其他錯誤
     該項失敗數＋1（滿 `max_fails` 這個期間就不再試）。失敗（budget 除外）記在該項的 obs。回框架的狀態。
+    「還沒公布」的間隔 `not_yet_retry_s` 可以是一串（見 `_retry_after`）；`_batch_due` 要用同一個 `max_not_yet`。
     """
     state = _batch_state(ctx, key, period)
     tally = _Tally()
@@ -407,7 +418,7 @@ def _run_batch(
             else:
                 tally.not_yet += 1
                 count = int((state["wait"].get(item) or [0, 0.0])[0]) + 1
-                state["wait"][item] = [count, now + float(not_yet_retry_s)]
+                state["wait"][item] = [count, now + _retry_after(not_yet_retry_s, count)]
     finally:
         _save_state(ctx, key, state)
     return tally.status()
@@ -1628,31 +1639,57 @@ def _run_calendar(ctx: Any) -> Optional[str]:
 
 # ── 美債 ─────────────────────────────────────────────────────────────────────
 
+# 財政部的殖利率檔有時晚上架：2026-11-12 那一列到美東 19:39 還沒有，舊規則每期只問 4 次、約 3 小時，之後整個 D 不再抓，
+# 10 年債停在 11/10 好幾天。「還沒公布」現在一路等到下一個 D（期間換日就重來）：前 4 次每小時，之後每 3 小時一次。
+# 每 15 分鐘一輪、都沒公布時，一個 D 的次數：24 小時 10 次、週五到週一 26 次（美東換回標準時間那週 73 小時、27 次）、NYSE 表最長
+# 的一段（2026-12-24 早收到 12/28，99 小時）35 次，比 UST_MAX_NOT_YET 小（test_market_pipeline_us 以絕對秒數走完整張 NYSE 表核對）。
+# us.ust 與 us.infl.be（名目、實質各自計次）共用這一組；_due 與 _run 一定讀同一個上限：只有 due 提高，第 5 次起 run 找不到可做的
+# 項目卻回 ok；只有 run 提高，第 5 次之後 due 回 False，等於沒改。帳本是 home.treasury.gov 的預設（每台北日 200 次）：一天約 10 輪
+# （DST 回撥那週或排程抖動時 11 輪），每輪平常 ≤3 個請求、新月份還沒有自己的列時 ≤6 個，加上失敗重試最壞約 100 個。
+UST_RETRY_S = (3600.0, 3600.0, 3600.0, 3 * 3600.0)  # 第 n 次還沒公布之後多久再看；第 4 次之後都用最後一個
+UST_MAX_NOT_YET = 40  # 保險：比任何一段 D 到下一個 D 的次數大
+
 
 def _prev_month(day: date) -> date:
     return (day.replace(day=1) - timedelta(days=1)).replace(day=1)
 
 
 def _due_ust(ctx: Any) -> bool:
-    return _batch_due(ctx, "us.ust", _iso(current_d(ctx)), ("ust",))
+    return _batch_due(ctx, "us.ust", _iso(current_d(ctx)), ("ust",), max_not_yet=UST_MAX_NOT_YET)
 
 
 def _run_ust(ctx: Any) -> Optional[str]:
     day = current_d(ctx)
     if day is None:
         return None
+    expected = market_calendar.latest_bond_session(day).isoformat()  # 債市休市的 D 沒有列：等的是前一個債市交易日
 
     def one(_: str) -> str:
         rows: dict[str, list] = {item[0]: item for item in _obs_payload(ctx, OBS_UST).get("rows") or []
                                  if isinstance(item, list) and item and isinstance(item[0], str)}
-        months = [day.replace(day=1)]
+        current = day.replace(day=1)
+        months = [current]
         if len(rows) < 2:
-            months.append(_prev_month(day))  # 冷啟動在月初：上個月的最後一列才有「前一列」
-        for month in months:
+            months.append(_prev_month(day))  # 冷啟動在月初：上個月的最後一列才有「前一列」，問不到就失敗
+        # 新月份還沒有自己的列（已存的最新一列還在上個月）：月底那場的列若在換期前最後一次詢問之後才上架，再問一次上個月，
+        # 下個 D 還收得到；新月份的第一列存進來之前每輪多 1 個請求。這個請求只是順便，失敗不影響整輪（見下面）
+        catch_up = len(rows) >= 2 and max(rows) < current.isoformat()
+
+        def take(month: date) -> None:
             for row in src.fetch_treasury(month, http=ctx.http, ledger=ctx.ledger) or ():
                 if isinstance(row.date, date) and row.date <= day:
                     rows[row.date.isoformat()] = [row.date.isoformat(), _finite(row.m3), _finite(row.y2),
                                                   _finite(row.y10), _finite(row.y30)]
+
+        # TODO(deferred 2026-11-27 CE-N1): 見 ops/state/review_metrics/deferred.md
+        for month in months:
+            take(month)  # 當月先問；冷啟動時上個月也是必要的：失敗照舊讓整輪失敗
+        if catch_up:
+            try:
+                take(_prev_month(day))
+            except Exception as exc:  # noqa: BLE001 - 順便問的上個月失敗：當月拿到的列照存、照 done／not_yet 走，只記一行
+                log.warning("market ust previous month not read, skipped month=%s error_type=%s",
+                            _prev_month(day).strftime("%Y-%m"), _kind(exc))
         if not rows:
             raise market_calc.ParseError("empty")
         latest = max(rows)
@@ -1661,11 +1698,12 @@ def _run_ust(ctx: Any) -> Optional[str]:
             ctx.store.obs_not_yet(OBS_UST)
         else:
             ctx.store.put_obs(OBS_UST, {"rows": [rows[key] for key in sorted(rows)[-UST_ROWS:]]}, data_date=latest)
-        # 美債用自己序列的前一列（哥倫布日債市休市、股市照開）：D 沒有列不算錯，稍後再看一次。
-        return "done" if latest >= day.isoformat() else "not_yet"
+        # 美債用自己序列的前一列（哥倫布日、退伍軍人節債市休市、股市照開）：D 是休市日時，等的是前一個債市交易日，已經有就做完
+        # （不用把「還沒公布」的次數耗在永遠不會有的列上）；平常日子 D 還沒公布 → not_yet，照 UST_RETRY_S 等到下一個 D。
+        return "done" if latest >= expected else "not_yet"
 
-    return _run_batch(ctx, "us.ust", day.isoformat(), ("ust",), one, obs_for=lambda _: OBS_UST, max_not_yet=4,
-                      not_yet_retry_s=3600.0)
+    return _run_batch(ctx, "us.ust", day.isoformat(), ("ust",), one, obs_for=lambda _: OBS_UST,
+                      max_not_yet=UST_MAX_NOT_YET, not_yet_retry_s=UST_RETRY_S)
 
 
 # ── CFTC（週）、FINRA（月） ───────────────────────────────────────────────────

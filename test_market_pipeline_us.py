@@ -211,6 +211,7 @@ class FakeHttp:
         if host == "home.treasury.gov":
             ym = query["field_tdr_date_value_month"]
             self.calls.append(("treasury", ym, query))
+            self._check_fail(host, f"treasury:{ym}")  # 某個月的檔出錯（鍵例 "treasury:202610"）：請求照樣記在 calls
             return self.treasury.get(ym, TREASURY_HEADER + "\n")
         if host == "www.ssga.com":
             self.calls.append(("ssga", "", query))
@@ -1464,6 +1465,216 @@ def test_treasury_rows_and_not_yet_when_d_is_missing(env):
     assert run(env, "us.ust", NOW + 3600) == "ok"
     assert obs(env, pipe.OBS_UST)["data_date"] == "2026-10-16"
     assert env.http.requested("treasury").count("202609") == 1  # 有前一列之後不再抓上個月
+
+
+def treasury_month(ym: str, last: date, skip: tuple = ()) -> str:
+    """財政部 ym 月份的檔：到 last 為止每個平日一列（扣掉 skip 的債市休市日），新的在上；10 年債＝5.00＋日數／100。"""
+    year, month = int(ym[:4]), int(ym[4:])
+    lines, day = [], last
+    while (day.year, day.month) == (year, month):
+        if day.weekday() < 5 and day not in skip:
+            lines.append(f"{day:%m/%d/%Y},4.10,4.20,4.70,{5.0 + day.day / 100:.2f},5.40")
+        day -= timedelta(days=1)
+    return TREASURY_HEADER + "\n" + "\n".join(lines) + "\n"
+
+
+def tick_ust(env, start: float, minutes: int, step: int = 15) -> tuple[list[int], dict[int, str]]:
+    """每 15 分鐘一輪跑 us.ust（經過框架：due 先看）：回 (真的送了財政部請求的輪離 start 幾分鐘, 每一輪的結果)。"""
+    asked, results = [], {}
+    for minute in range(0, minutes + 1, step):
+        before = len(env.http.requested("treasury"))
+        results[minute] = run(env, "us.ust", start + minute * 60)
+        if len(env.http.requested("treasury")) > before:
+            asked.append(minute)
+    return asked, results
+
+
+def test_a_late_treasury_file_is_asked_hourly_four_times_then_every_three_hours(env):
+    env.http.treasury["202610"] = treasury_month("202610", date(2026, 10, 15))  # 10/16 一直沒上架
+    asked, results = tick_ust(env, NOW, 12 * 60)
+    assert asked == [0, 60, 120, 180, 360, 540, 720]
+    assert {minute: results[minute] for minute in asked} == {minute: "not_yet" for minute in asked}
+    assert {result for minute, result in results.items() if minute not in asked} == {"not_due"}
+    assert pipe._state(ctx_at(env, NOW), "us.ust")["wait"]["ust"][0] == 7
+    assert env.store.task_state("us.ust")["fail_streak"] == 0
+
+
+def test_a_row_that_shows_up_after_the_old_four_tries_is_still_collected(env):
+    env.http.treasury["202610"] = treasury_month("202610", date(2026, 10, 15))
+    asked, _ = tick_ust(env, NOW, 5 * 60)
+    assert asked == [0, 60, 120, 180]  # 舊規則在這裡就停了：這個 D 之後不再問
+    env.http.treasury["202610"] = treasury_month("202610", date(2026, 10, 16))  # 第 5 小時上架
+    assert run(env, "us.ust", NOW + 5 * 3600 + 900) == "not_due"  # 下一次要到第 6 小時
+    assert run(env, "us.ust", NOW + 6 * 3600) == "ok"
+    got = obs(env, pipe.OBS_UST)
+    assert got["data_date"] == "2026-10-16" and got["payload"]["rows"][-1] == ["2026-10-16", 4.2, 4.7, 5.16, 5.4]
+    assert run(env, "us.ust", NOW + 7 * 3600) == "not_due"  # 這個 D 做完了
+
+
+def test_a_day_without_the_row_costs_ten_asks_and_the_next_d_starts_over(env):
+    start = at(2026, 10, 14, 16, 30)  # D＝10/14（週三）
+    env.http.treasury["202610"] = treasury_month("202610", date(2026, 10, 13))
+    asked, _ = tick_ust(env, start, 24 * 60 - 15)  # 到下一個 D 之前
+    assert asked == [0, 60, 120, 180, 360, 540, 720, 900, 1080, 1260]
+    assert run(env, "us.ust", start + 24 * 3600) == "not_yet"  # D＝10/15：期間換日，從頭來
+    state = pipe._state(ctx_at(env, start + 24 * 3600), "us.ust")
+    assert state["period"] == "2026-10-15" and state["wait"]["ust"][0] == 1
+
+
+def test_due_and_run_stop_at_the_same_count(env, monkeypatch):
+    monkeypatch.setattr(pipe, "UST_MAX_NOT_YET", 6)
+    env.http.treasury["202610"] = treasury_month("202610", date(2026, 10, 15))
+    asked, results = tick_ust(env, NOW, 24 * 60)
+    assert asked == [0, 60, 120, 180, 360, 540]  # 第 6 次之後 due 就回 False，不是 run 空轉回 ok
+    assert set(results.values()) == {"not_yet", "not_due"}
+
+
+@pytest.mark.parametrize("holiday, day_before", [
+    (date(2026, 10, 12), date(2026, 10, 9)), (date(2026, 11, 11), date(2026, 11, 10)),
+    (date(2027, 10, 11), date(2027, 10, 8)), (date(2027, 11, 11), date(2027, 11, 10)),
+])
+def test_a_bond_holiday_is_done_on_the_first_pass_and_never_asked_again(env, holiday, day_before):
+    ym = f"{holiday:%Y%m}"
+    env.http.treasury[ym] = treasury_month(ym, holiday, skip=(holiday,))  # 債市休市：財政部的檔沒有這天
+    start = datetime(holiday.year, holiday.month, holiday.day, 17, 0, tzinfo=ET).timestamp()
+    assert pipe.current_d(ctx_at(env, start)) == holiday  # 股市照開：D 就是休市日
+    assert run(env, "us.ust", start) == "ok"
+    assert obs(env, pipe.OBS_UST)["data_date"] == day_before.isoformat()
+    state = pipe._state(ctx_at(env, start), "us.ust")
+    assert state["done"] == ["ust"] and state["wait"] == {}
+    asked, results = tick_ust(env, start + 900, 23 * 60)  # 到下一個 D 之前
+    assert asked == [] and set(results.values()) == {"not_due"}
+    assert env.http.requested("treasury").count(ym) == 1
+
+
+def test_a_bond_holiday_still_waits_when_the_day_before_has_not_been_published(env):
+    start = at(2026, 11, 11, 17, 0)  # 退伍軍人節：等的是 11/10
+    env.http.treasury["202611"] = treasury_month("202611", date(2026, 11, 9))
+    asked, results = tick_ust(env, start, 5 * 60)
+    assert asked == [0, 60, 120, 180] and results[0] == "not_yet"
+    env.http.treasury["202611"] = treasury_month("202611", date(2026, 11, 10))
+    assert run(env, "us.ust", start + 6 * 3600) == "ok"
+    assert obs(env, pipe.OBS_UST)["data_date"] == "2026-11-10"
+
+
+def test_a_day_the_stock_market_is_closed_but_the_bond_market_is_open_is_collected_with_the_next_d(env):
+    """2026-04-03 耶穌受難日：NYSE 休、債市只提早收，財政部的檔有那天的列。D＝04-02 時那一列晚於 D 不收；04-06 那個 D 收進來。
+    描述現況的測試：這個結果不靠 BOND_ONLY_HOLIDAYS 和新的重試規則就成立，只是以前沒有測到「股市休、債市開」這個方向。"""
+    env.http.treasury["202604"] = treasury_month("202604", date(2026, 4, 3))  # 04-01、04-02、04-03
+    thursday = at(2026, 4, 2, 17, 0)
+    assert pipe.current_d(ctx_at(env, thursday)) == date(2026, 4, 2)
+    assert run(env, "us.ust", thursday) == "ok"
+    assert obs(env, pipe.OBS_UST)["data_date"] == "2026-04-02"  # 04-03 晚於 D：不收
+    monday = at(2026, 4, 6, 17, 0)
+    assert pipe.current_d(ctx_at(env, monday)) == date(2026, 4, 6)  # 04-03 沒有 D（NYSE 休市）
+    assert run(env, "us.ust", monday) == "not_yet"  # 04-06 的列還沒上架
+    assert obs(env, pipe.OBS_UST)["data_date"] == "2026-04-03"  # 但休市那天的列收進來了
+
+
+def test_a_row_of_a_months_last_session_that_shows_up_after_the_last_ask_is_collected_in_the_next_period(env):
+    """D＝10/30（週五）的列一直到最後一問（第 72 小時＝11/02 15:30 美東；11/01 換回標準時間，到下一個 D 共 73 小時）之後、換期
+    （11/02 16:30）之前才上架。新的 D＝11/02 時已存的列還停在 10 月，所以連上個月的檔一起問，10/30 才收得到；新月份有了自己的
+    列之後，只問當月的檔。"""
+    start = at(2026, 10, 30, 16, 30)
+
+    def stored_days():
+        return [row[0] for row in obs(env, pipe.OBS_UST)["payload"]["rows"]]
+
+    env.http.treasury["202610"] = treasury_month("202610", date(2026, 10, 29))  # 10/30 一直沒上架
+    asked, _ = tick_ust(env, start, 72 * 60)
+    assert asked[-1] == 72 * 60  # 這個 D 的最後一問
+    assert stored_days()[-1] == "2026-10-29"
+    env.http.treasury["202610"] = treasury_month("202610", date(2026, 10, 30))  # 最後一問之後上架
+    assert run(env, "us.ust", start + 72 * 3600 + 1800) == "not_due"
+    assert run(env, "us.ust", start + 73 * 3600) == "not_yet"  # D＝11/02：11 月的檔還沒有 11/02 那一列
+    assert stored_days()[-1] == "2026-10-30"  # 但上個月月底那一列收到了
+    env.http.treasury["202611"] = treasury_month("202611", date(2026, 11, 2))
+    assert run(env, "us.ust", start + 74 * 3600) == "ok"
+    before = len(env.http.requested("treasury"))
+    env.http.treasury["202611"] = treasury_month("202611", date(2026, 11, 3))
+    assert run(env, "us.ust", at(2026, 11, 3, 17, 0)) == "ok"
+    assert env.http.requested("treasury")[before:] == ["202611"]  # 已存的列有 11 月的了：只問當月的檔
+
+
+def test_a_failing_request_for_the_previous_month_does_not_cost_the_rows_of_the_current_month(env, caplog):
+    """上個月那個請求只是順便多問的：它一直逾時時，當月的列照存、照 done／not_yet 走，結果和沒有多問時一樣。"""
+    caplog.set_level("WARNING", logger="market_pipeline_us")  # 用層級名稱：這個測試不依賴檔頭的 import logging
+    env.http.treasury["202610"] = treasury_month("202610", date(2026, 10, 30))
+    assert run(env, "us.ust", at(2026, 10, 30, 17, 0)) == "ok"  # 已存的列停在 10 月
+    env.http.fail["treasury:202610"] = "timeout"  # 10 月的檔一直壞；11 月的檔正常，但 11/02 那一列還沒上架
+    monday = at(2026, 11, 2, 17, 0)
+    before = len(env.http.requested("treasury"))
+    assert run(env, "us.ust", monday) == "not_yet"
+    assert env.store.task_state("us.ust")["fail_streak"] == 0  # 不是失敗的一輪
+    assert obs(env, pipe.OBS_UST)["data_date"] == "2026-10-30"
+    assert env.http.requested("treasury")[before:] == ["202611", "202610"]  # 當月先問；上個月問了、逾時了，沒有擋住整輪
+    env.http.treasury["202611"] = treasury_month("202611", date(2026, 11, 2))  # 11/02 上架
+    assert run(env, "us.ust", monday + 3600) == "ok"
+    assert obs(env, pipe.OBS_UST)["data_date"] == "2026-11-02"
+    env.http.treasury["202611"] = treasury_month("202611", date(2026, 11, 3))
+    before = len(env.http.requested("treasury"))
+    assert run(env, "us.ust", at(2026, 11, 3, 17, 0)) == "ok"
+    assert obs(env, pipe.OBS_UST)["data_date"] == "2026-11-03"
+    assert env.http.requested("treasury")[before:] == ["202611"]  # 當月有列之後不再問上個月
+    warnings = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]
+    assert warnings == ["market ust previous month not read, skipped month=2026-10 error_type=timeout"] * 2  # 問了上個月的兩輪各一行，只有種類與月份
+
+
+def test_a_failing_previous_month_still_fails_the_round_on_a_cold_start(env):
+    """描述不變的行為：冷啟動（還沒有兩列）時上個月是必要的，日變化要有前一列；它失敗整輪就失敗，什麼都不存。
+    只有已存的列停在上個月時順便多問的那個上個月，失敗才不影響整輪（上一個測試）。"""
+    env.http.treasury["202611"] = treasury_month("202611", date(2026, 11, 2))
+    env.http.fail["treasury:202610"] = "timeout"
+    assert run(env, "us.ust", at(2026, 11, 2, 17, 0)) == "timeout"
+    assert env.store.task_state("us.ust")["fail_streak"] == 1
+    assert not (obs(env, pipe.OBS_UST) or {}).get("payload")  # 當月的列也沒存
+
+
+def test_a_failing_request_for_the_current_month_still_fails_the_round(env):
+    """描述不變的行為：只有順便多問的上個月可以失敗；當月的請求失敗，整輪照舊失敗，資料停在原來的日期。"""
+    env.http.treasury["202610"] = treasury_month("202610", date(2026, 10, 30))
+    assert run(env, "us.ust", at(2026, 10, 30, 17, 0)) == "ok"
+    env.http.fail["treasury:202611"] = "timeout"  # 11 月的檔壞了，10 月的檔正常
+    assert run(env, "us.ust", at(2026, 11, 2, 17, 0)) == "timeout"
+    assert env.store.task_state("us.ust")["fail_streak"] == 1
+    assert obs(env, pipe.OBS_UST)["data_date"] == "2026-10-30"
+
+
+def test_run_batch_takes_a_schedule_of_gaps_and_a_plain_number_as_before(env):
+    def waits(key, retry, rounds):
+        out, now = [], NOW
+        for _ in range(rounds):
+            ctx = ctx_at(env, now)
+            pipe._run_batch(ctx, key, "p", ("a",), lambda _item: "not_yet", max_not_yet=99, not_yet_retry_s=retry)
+            count, retry_at = pipe._state(ctx, key)["wait"]["a"]
+            out.append((count, retry_at - now))
+            now = retry_at
+        return out
+
+    assert waits("x.schedule", (10.0, 20.0), 4) == [(1, 10.0), (2, 20.0), (3, 20.0), (4, 20.0)]  # 第 n 次用第 n 個，之後沿用最後一個
+    assert waits("x.plain", 30.0, 3) == [(1, 30.0), (2, 30.0), (3, 30.0)]  # 一個數字＝每次一樣（其他任務照舊）
+
+
+def test_the_retry_count_stays_below_the_cap_for_every_gap_between_two_ds_in_the_nyse_table():
+    cal = market_calendar.Calendar("us")
+    days, day = [], market_calendar.NYSE_TABLE_FROM
+    while day <= market_calendar.NYSE_SUPPORTED_UNTIL:
+        if cal.is_session(day):
+            days.append(day)
+        day += timedelta(days=1)
+    ready = [cal.close_time(d) + market_calendar.US_READY_AFTER for d in days]  # 每個 D 從這個時刻起算
+
+    def asks(gap_s: float) -> int:  # 都沒公布時，一個 D 到下一個 D 之間問幾次（連續時間；實際每 15 分鐘一輪）
+        t, count = 0.0, 0
+        while t < gap_s:
+            count += 1
+            t += pipe._retry_after(pipe.UST_RETRY_S, count)
+        return count
+
+    assert (asks(24 * 3600), asks(72 * 3600), asks(73 * 3600)) == (10, 26, 27)  # 平日、週五到週一、美東換回標準時間那週的週五到週一
+    # 用絕對秒數：兩個 aware datetime 相減（同一個 ZoneInfo）算的是牆上時間，DST 的週末會差 1 小時（71／73 小時被算成 72）
+    worst = max(asks(b.timestamp() - a.timestamp()) for a, b in zip(ready, ready[1:]))
+    assert worst < pipe.UST_MAX_NOT_YET  # 上限不會把任何一段 D 切掉（2026–27 最長 99 小時：35 次）
 
 
 def cftc_row(code: str, report: date, lev_l: int = 100, lev_s: int = 60) -> src.CftcRow:

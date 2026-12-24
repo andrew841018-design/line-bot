@@ -454,31 +454,96 @@ def test_real_lagging_a_day_behind_nominal_is_not_yet_and_the_day_does_not_count
     assert market_calc.breakeven_values(be_rows(env))["y5"]["date"] == "2026-10-22"
 
 
-def test_a_bond_holiday_has_no_row_so_d_stays_not_yet_four_times_then_stops(env):
-    """10/12 哥倫布日：股市開（D＝10/12）、債市休，兩個檔都沒有那一天；晚於 D 的列（10/13 起）一律不收。"""
+def test_a_bond_holiday_is_done_on_the_first_pass_and_never_asked_again(env):
+    """10/12 哥倫布日：股市開（D＝10/12）、債市休，兩個檔都沒有那一天；等的是前一個債市交易日（10/09），已經有就做完。
+    晚於 D 的列（10/13 起）一律不收。"""
     feed_files(env)
     now = at(2026, 10, 12, 17, 0)
     assert market_pipeline_us.current_d(ctx_at(env, now)) == date(2026, 10, 12)
-    assert run(env, "us.infl.be", now) == "not_yet"
+    assert run(env, "us.infl.be", now) == "ok"
     assert be_rows(env)[-1]["date"] == "2026-10-09" and "2026-10-13" not in {row["date"] for row in be_rows(env)}
-    for hours in (1, 2, 3):
-        assert run(env, "us.infl.be", now + hours * 3600) == "not_yet"
-    assert run(env, "us.infl.be", now + 4 * 3600) == "not_due"  # 每小時一次、最多 4 次，之後這個 D 不再問
+    state = market_pipeline_us._state(ctx_at(env, now), pipe.BE_KEY)
+    assert state["done"] == ["nominal", "real"] and state["wait"] == {}
+    asked = len(env.http.calls)
+    for hours in (1, 2, 3, 4, 12):
+        assert run(env, "us.infl.be", now + hours * 3600) == "not_due"  # 不再問
+    assert len(env.http.calls) == asked
     assert env.store.task_state("us.infl.be")["fail_streak"] == 0
     values = market_calc.breakeven_values(be_rows(env))
     assert values["y10"]["date"] == "2026-10-09"  # 資料停在 10/09，卡上的日期照實寫
 
 
-def test_a_second_holiday_the_day_before_veterans_day_is_the_same_story(env):
-    """11/11 退伍軍人節：同樣兩個檔都沒有那天（合成檔）。"""
+def test_a_second_bond_holiday_veterans_day_is_done_on_the_first_pass_too(env):
+    """11/11 退伍軍人節：同樣兩個檔都沒有那天（合成檔），等的是 11/10。"""
     days = [date(2026, 11, n) for n in (2, 3, 4, 5, 6, 9, 10)]
     env.http.csv[("nominal", "202611")] = make_csv(NOMINAL_HEADER, {d: (4.5, 4.7) for d in days})
     env.http.csv[("real", "202611")] = make_csv(REAL_HEADER, {d: (2.2, 2.3) for d in days})
     env.http.csv[("nominal", "202610")], env.http.csv[("real", "202610")] = NOMINAL_202610, REAL_202610
     now = at(2026, 11, 11, 17, 0)
     assert market_pipeline_us.current_d(ctx_at(env, now)) == date(2026, 11, 11)
-    assert run(env, "us.infl.be", now) == "not_yet"
+    assert run(env, "us.infl.be", now) == "ok"
     assert be_rows(env)[-1]["date"] == "2026-11-10"
+    assert run(env, "us.infl.be", now + 3600) == "not_due"
+
+
+def test_a_bond_holiday_still_waits_when_the_files_lack_the_day_before(env):
+    days = [date(2026, 11, n) for n in (2, 3, 4, 5, 6, 9)]  # 11/10 還沒上架
+    env.http.csv[("nominal", "202610")], env.http.csv[("real", "202610")] = NOMINAL_202610, REAL_202610
+    env.http.csv[("nominal", "202611")] = make_csv(NOMINAL_HEADER, {d: (4.5, 4.7) for d in days})
+    env.http.csv[("real", "202611")] = make_csv(REAL_HEADER, {d: (2.2, 2.3) for d in days})
+    now = at(2026, 11, 11, 17, 0)
+    assert run(env, "us.infl.be", now) == "not_yet"
+    for hours in (1, 2, 3):
+        assert run(env, "us.infl.be", now + hours * 3600) == "not_yet"
+    for curve, header in (("nominal", NOMINAL_HEADER), ("real", REAL_HEADER)):
+        env.http.csv[(curve, "202611")] = make_csv(header, {d: (4.5, 4.7) for d in days + [date(2026, 11, 10)]})
+    assert run(env, "us.infl.be", now + 5 * 3600) == "not_due"  # 第 4 次之後每 3 小時：下一次是第 6 小時
+    assert run(env, "us.infl.be", now + 6 * 3600) == "ok"
+    assert be_rows(env)[-1]["date"] == "2026-11-10"
+
+
+def test_a_day_the_stock_market_is_closed_but_the_bond_market_is_open_is_collected_with_the_next_d(env):
+    """2026-04-03 耶穌受難日：NYSE 休、債市只提早收，兩個檔都有那天的列。D＝04-02 時那一列晚於 D 不收；04-06 那個 D 收進來。
+    描述現況的測試：這個結果不靠 BOND_ONLY_HOLIDAYS 和新的重試規則就成立，只是以前沒有測到「股市休、債市開」這個方向。"""
+    march, april = [date(2026, 3, 30), date(2026, 3, 31)], [date(2026, 4, 1), date(2026, 4, 2), date(2026, 4, 3)]
+    for curve, header in (("nominal", NOMINAL_HEADER), ("real", REAL_HEADER)):
+        env.http.csv[(curve, "202603")] = make_csv(header, {d: (4.5, 4.7) for d in march})
+        env.http.csv[(curve, "202604")] = make_csv(header, {d: (4.5, 4.7) for d in april})
+    thursday = at(2026, 4, 2, 17, 0)
+    assert market_pipeline_us.current_d(ctx_at(env, thursday)) == date(2026, 4, 2)
+    assert run(env, "us.infl.be", thursday) == "ok"
+    assert be_rows(env)[-1]["date"] == "2026-04-02"  # 04-03 晚於 D：不收
+    monday = at(2026, 4, 6, 17, 0)
+    assert market_pipeline_us.current_d(ctx_at(env, monday)) == date(2026, 4, 6)  # 04-03 沒有 D（NYSE 休市）
+    assert run(env, "us.infl.be", monday) == "not_yet"  # 04-06 的列還沒上架
+    assert be_rows(env)[-1]["date"] == "2026-04-03"  # 但休市那天的列收進來了
+
+
+def test_a_nominal_file_that_is_late_is_asked_again_after_the_old_four_tries(env):
+    feed_files(env)
+    earlier = {p.date: (p.y5, p.y10) for p in src.parse_treasury_yields(NOMINAL_202610, "nominal") if p.date < D}
+    env.http.csv[("nominal", "202610")] = make_csv(NOMINAL_HEADER, earlier)  # 名目檔還沒有 10/22
+    assert run(env, "us.infl.be") == "partial"  # 實質到 D、名目還沒
+    for hours in (1, 2, 3):
+        assert run(env, "us.infl.be", NOW + hours * 3600) == "not_yet"
+    assert run(env, "us.infl.be", NOW + 4 * 3600) == "not_due"  # 前 4 次每小時，之後每 3 小時
+    assert run(env, "us.infl.be", NOW + 6 * 3600 - 900) == "not_due"
+    assert run(env, "us.infl.be", NOW + 6 * 3600) == "not_yet"
+    env.http.csv[("nominal", "202610")] = NOMINAL_202610  # 財政部補上了
+    assert run(env, "us.infl.be", NOW + 9 * 3600) == "ok"
+    assert market_calc.breakeven_values(be_rows(env))["y5"]["date"] == "2026-10-22"
+    assert run(env, "us.infl.be", NOW + 12 * 3600) == "not_due"
+
+
+def test_due_and_run_stop_at_the_same_count(env, monkeypatch):
+    monkeypatch.setattr(market_pipeline_us, "UST_MAX_NOT_YET", 6)
+    feed_files(env)
+    earlier = {p.date: (p.y5, p.y10) for p in src.parse_treasury_yields(NOMINAL_202610, "nominal") if p.date < D}
+    env.http.csv[("nominal", "202610")] = make_csv(NOMINAL_HEADER, earlier)
+    results = {hours: run(env, "us.infl.be", NOW + hours * 3600) for hours in range(24)}  # 到下一個 D（10/23 16:30）之前
+    asked = [hours for hours in results if results[hours] in ("partial", "not_yet")]
+    assert asked == [0, 1, 2, 3, 6, 9]  # 第 6 次之後 due 就回 False，不是 run 空轉回 ok
+    assert set(results.values()) == {"partial", "not_yet", "not_due"}
 
 
 @pytest.mark.parametrize("current_file", ["header_only", "not_created_yet"])

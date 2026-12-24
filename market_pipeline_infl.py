@@ -11,7 +11,9 @@ import 壞掉只停它自己的任務」，美股其他任務不受影響。排�
   某檔還沒公布的格子是 None）。
   `us.ust`／`parse_treasury_csv` 一個位元組都不動，所以實質來源壞了，10 年債列與 GEX 用的 3 個月利率照常。
 - 兩個項目（nominal、real）各自一個 batch 項目：一個失敗不擋另一個；每個 D（美東最近收完的交易日）一個期間，沒有 D 那一天
-  → "not_yet"（每小時再看，最多 4 次），和 us.ust 同一套；債市休市的日子（10/12、11/11）本來就沒有列，D 沒有列只是 not_yet。
+  → "not_yet"（前 4 次每小時、之後每 3 小時，一路等到下一個 D），和 us.ust 同一組（market_pipeline_us.UST_RETRY_S／
+  UST_MAX_NOT_YET）；債市休市的日子（10/12、11/11）本來就沒有列，等的是前一個債市交易日（market_calendar.latest_bond_session），
+  已經有就算做完。
 - 同日才算、5 日變化在「名目與實質共同的日期」上數：這些在 market_calc.breakeven_values（publish 時算）；collect 只負責把兩份
   CSV 的格子對到同一個日期的列裡。
 - 月初：新月份的檔可能只有表頭（→ 沒有列）或還沒建好（→ 非 200，前 10 號當成沒有列）；這個檔已存的列太少、或最新一列還在上個月
@@ -44,6 +46,7 @@ from typing import Any, Callable, Optional
 from zoneinfo import ZoneInfo
 
 import market_calc
+import market_calendar
 import market_http
 import market_pipeline_us as us_pipe
 import market_sources_infl as src
@@ -116,13 +119,15 @@ def _fetch_month(ctx: Any, kind: str, month: date, last_day: date) -> Any:
 
 
 def _due_be(ctx: Any) -> bool:
-    return us_pipe._batch_due(ctx, BE_KEY, us_pipe._iso(us_pipe.current_d(ctx)), BE_ITEMS)
+    return us_pipe._batch_due(ctx, BE_KEY, us_pipe._iso(us_pipe.current_d(ctx)), BE_ITEMS,
+                              max_not_yet=us_pipe.UST_MAX_NOT_YET)
 
 
 def _run_be(ctx: Any) -> Optional[str]:
     day = us_pipe.current_d(ctx)
     if day is None:
         return None
+    expected = market_calendar.latest_bond_session(day).isoformat()  # 債市休市的 D 沒有列：等的是前一個債市交易日
 
     def one(kind: str) -> str:
         rows = _be_rows(ctx)
@@ -151,11 +156,12 @@ def _run_be(ctx: Any) -> Optional[str]:
         if not changed:
             ctx.store.obs_not_yet(OBS_INFL_BE)
         dates = _kind_dates(rows, kind)
-        # 債市休市的日子（哥倫布日、退伍軍人節）D 沒有列不算錯，稍後再看一次（和 us.ust 一樣）
-        return "done" if dates and dates[-1] >= day.isoformat() else "not_yet"
+        # 債市休市的日子（哥倫布日、退伍軍人節）D 沒有列：等的是前一個債市交易日，已經有就做完（和 us.ust 一樣）；
+        # 平常日子 D 還沒公布 → not_yet，照 UST_RETRY_S 等到下一個 D
+        return "done" if dates and dates[-1] >= expected else "not_yet"
 
     return us_pipe._run_batch(ctx, BE_KEY, day.isoformat(), BE_ITEMS, one, obs_for=lambda _item: OBS_INFL_BE,
-                              max_not_yet=4, not_yet_retry_s=3600.0)
+                              max_not_yet=us_pipe.UST_MAX_NOT_YET, not_yet_retry_s=us_pipe.UST_RETRY_S)
 
 
 # ── CPI 與核心 CPI（BLS） ─────────────────────────────────────────────────────

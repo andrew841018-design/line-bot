@@ -72,6 +72,17 @@ NYSE_EARLY_CLOSE: dict[date, time] = {
 }
 NYSE_TABLE_FROM = date(2026, 1, 1)
 NYSE_SUPPORTED_UNTIL = date(2027, 12, 31)
+# 債市（SIFMA 建議）全天休市、NYSE 照開的日子（哥倫布日、退伍軍人節）：財政部的殖利率檔這天沒有列（2026-10-12、2026-11-11 的檔
+# 實測沒有）。SIFMA 其他的全天休市日和上面 NYSE 的休市日相同，D 本來就不會落在那些日子；2026-04-03 耶穌受難日反過來（NYSE 休、
+# 債市只提早收），D 不在那天，用不到。日期＝SIFMA 美國假日表（https://www.sifma.org/resources/general/holiday-schedule）逐日
+# 減掉上面的 NYSE 休市日；2027 的兩天還沒有財政部的檔可驗。範圍和 NYSE 表一樣，延長 NYSE 表時要一起補
+# （test_market_calendar 綁住兩張表涵蓋的年份）。
+BOND_ONLY_HOLIDAYS: dict[date, str] = {
+    date(2026, 10, 12): "Columbus Day",
+    date(2026, 11, 11): "Veterans Day",
+    date(2027, 10, 11): "Columbus Day",
+    date(2027, 11, 11): "Veterans Day",
+}
 
 US_OBSERVED_SYMBOL = "SPY"  # market_pipeline_us 存在 closes("us", "SPY")
 TW_OBSERVED_SYMBOL = "TAIEX"  # market_pipeline_tw 存在 closes("tw", "TAIEX")
@@ -510,6 +521,20 @@ def latest_closed_us_session(cal: Calendar, now: Any) -> Optional[date]:
             return day
         day -= timedelta(days=1)
     return None
+
+
+def latest_bond_session(day: Any) -> date:
+    """財政部殖利率檔預期已經有列的最近一天：D 本身；D 是債市休市日（BOND_ONLY_HOLIDAYS）就往前退到前一個債市交易日。
+    兩個前提（2026–2027 都成立）：輸入是 NYSE 交易日（美債任務傳進來的 D 本來就是）；債市休市日的前一個平日不是 NYSE 與債市共同的
+    休市日（往前退只跳過週末和 BOND_ONLY_HOLIDAYS，不看 NYSE_HOLIDAYS）。輸入是週末時只往前退到前一個平日，那天不一定有列
+    （例：2027-03-27 退到耶穌受難日 03-26，NYSE 與債市都休）。表外的年份沒有債市休市資料，照 D（NYSE 表外時 D 是 None、
+    美債任務本來就不跑）。"""
+    day = _as_date(day)
+    for _ in range(_MAX_GAP_DAYS + 1):
+        if day.weekday() < 5 and day not in BOND_ONLY_HOLIDAYS:
+            return day
+        day -= timedelta(days=1)
+    return day
 
 
 def latest_tw_session(cal: Calendar, now: Any) -> Optional[date]:

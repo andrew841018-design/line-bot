@@ -109,6 +109,50 @@ def test_nyse_table_is_the_official_copy():
     assert mc.NYSE_SUPPORTED_UNTIL == _d("2027-12-31")
 
 
+# ── 債市休市日（SIFMA 全天休市、NYSE 照開；財政部的殖利率檔這天沒有列） ────────────────────────────
+
+
+def test_bond_only_holidays_are_the_sifma_closes_on_which_nyse_is_open():
+    assert mc.BOND_ONLY_HOLIDAYS == {
+        _d("2026-10-12"): "Columbus Day", _d("2026-11-11"): "Veterans Day",
+        _d("2027-10-11"): "Columbus Day", _d("2027-11-11"): "Veterans Day",
+    }
+    cal = Calendar("us")
+    for day in mc.BOND_ONLY_HOLIDAYS:
+        assert day.weekday() < 5 and day not in mc.NYSE_HOLIDAYS and cal.table_session(day) is True  # 股市照開：D 會落在這天
+
+
+def test_the_bond_table_covers_the_same_years_as_the_nyse_table():
+    # 延長 NYSE 表時，照 SIFMA 的建議休市表（https://www.sifma.org/resources/general/holiday-schedule）補這張表。這裡不要求每年都有
+    # 退伍軍人節：節日落在週末時，看 SIFMA 表上的補假日，補一個錯的日期比漏補更糟；完整清單由上面釘死 dict 的測試負責
+    years = range(mc.NYSE_TABLE_FROM.year, mc.NYSE_SUPPORTED_UNTIL.year + 1)
+    cal = Calendar("us")
+    for year in years:
+        names = {name for day, name in mc.BOND_ONLY_HOLIDAYS.items() if day.year == year}
+        assert "Columbus Day" in names, year  # 每個涵蓋的年份至少有哥倫布日（十月第二個週一，不會落在週末）
+    for day in mc.BOND_ONLY_HOLIDAYS:
+        assert day.year in years, day  # 表外沒有多的
+        assert day.weekday() < 5 and cal.table_session(day) is True, day  # 每個日期都是 NYSE 開市的平日（D 會落在這天）
+
+
+@pytest.mark.parametrize(
+    "day,expected",
+    [
+        ("2026-11-12", "2026-11-12"),  # 一般的日子：自己
+        ("2026-10-09", "2026-10-09"),  # 休市日的前一個交易日
+        ("2026-10-12", "2026-10-09"),  # 哥倫布日（週一）：退到上週五
+        ("2026-11-11", "2026-11-10"),  # 退伍軍人節（週三）
+        ("2027-10-11", "2027-10-08"),
+        ("2027-11-11", "2027-11-10"),
+        ("2026-10-17", "2026-10-16"),  # 週六：D 不會是週末，只是往前退到前一個平日（那天不一定有列，見 docstring）
+        ("2028-10-10", "2028-10-10"),  # 表外（不是假日的一天，延長表時不用換）：沒有債市休市資料，照 D（NYSE 表外時 D 是 None、美債任務不跑）
+    ],
+)
+def test_latest_bond_session_steps_back_from_a_bond_holiday(day, expected):
+    assert mc.latest_bond_session(_d(day)) == _d(expected)
+    assert mc.latest_bond_session(day) == _d(expected)  # 也收 ISO 字串
+
+
 @pytest.mark.parametrize(
     "day,expected",
     [
