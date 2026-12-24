@@ -7003,12 +7003,12 @@ def test_plain_calendar_correction_updates_event_and_reminder(monkeypatch):
         return [event_row] if "打球" in keywords else []
 
     monkeypatch.setattr(calendar_db, "search_by_keyword", fake_search)
-    monkeypatch.setattr(calendar_db, "list_upcoming", lambda *a, **k: [])
+    monkeypatch.setattr(calendar_db, "list_upcoming", lambda *a, **k: [event_row])
     monkeypatch.setattr(calendar_db, "list_past", lambda *a, **k: [])
     monkeypatch.setattr(
         calendar_db,
         "correct_event_and_reminder_by_id",
-        lambda group_id, event_id, new_date=None, new_time=None, new_title=None:
+        lambda group_id, event_id, new_date=None, new_time=None, new_title=None, keep_participants=False:
         event_updates.append(
             (event_id, new_date, new_time, new_title)
         )
@@ -7029,10 +7029,8 @@ def test_plain_calendar_correction_updates_event_and_reminder(monkeypatch):
     )
     monkeypatch.setattr(
         main.memory,
-        "update_reminder_schedule",
-        lambda reminder_id, remind_at, source_text=None, action=None: reminder_updates.append(
-            (reminder_id, remind_at, source_text, action)
-        )
+        "reschedule_generic_reminder",
+        lambda *args, **kwargs: reminder_updates.append((args, kwargs))
         or True,
     )
     monkeypatch.setattr(main.memory, "append_turn", lambda *a, **k: None)
@@ -7061,15 +7059,15 @@ def test_plain_calendar_correction_updates_event_and_reminder(monkeypatch):
 
     main._handle_text_message(FakeEvent(), "G1")
 
-    assert event_updates == [("e-ball", target_date, "16:00", "全家羽球")]
+    assert event_updates == [("e-ball", target_date, "16:00", None)]
     assert reminder_updates == []
     assert replies
     assert "已更正" in replies[0]
-    assert "全家羽球" in replies[0]
+    assert "全家打球" in replies[0]
     assert "提醒已同步更新 1 筆" in replies[0]
 
 
-def test_calendar_time_only_correction_preserves_found_event_date(monkeypatch):
+def test_calendar_correction_for_a_day_the_event_is_not_on_changes_nothing(monkeypatch):
     import main
     import calendar_db
     from datetime import datetime, timedelta
@@ -7109,12 +7107,12 @@ def test_calendar_time_only_correction_preserves_found_event_date(monkeypatch):
         "search_by_keyword",
         lambda _gid, keywords, limit=10: [event_row] if "打球" in keywords else [],
     )
-    monkeypatch.setattr(calendar_db, "list_upcoming", lambda *a, **k: [])
+    monkeypatch.setattr(calendar_db, "list_upcoming", lambda *a, **k: [event_row])
     monkeypatch.setattr(calendar_db, "list_past", lambda *a, **k: [])
     monkeypatch.setattr(
         calendar_db,
         "correct_event_and_reminder_by_id",
-        lambda group_id, event_id, new_date=None, new_time=None, new_title=None:
+        lambda group_id, event_id, new_date=None, new_time=None, new_title=None, keep_participants=False:
         event_updates.append(
             (event_id, new_date, new_time, new_title)
         )
@@ -7135,10 +7133,8 @@ def test_calendar_time_only_correction_preserves_found_event_date(monkeypatch):
     )
     monkeypatch.setattr(
         main.memory,
-        "update_reminder_schedule",
-        lambda reminder_id, remind_at, source_text=None, action=None: reminder_updates.append(
-            (reminder_id, remind_at, source_text, action)
-        )
+        "reschedule_generic_reminder",
+        lambda *args, **kwargs: reminder_updates.append((args, kwargs))
         or True,
     )
     monkeypatch.setattr(main.memory, "append_turn", lambda *a, **k: None)
@@ -7160,7 +7156,7 @@ def test_calendar_time_only_correction_preserves_found_event_date(monkeypatch):
     main._try_handle_calendar_correction(FakeEvent(), "G1", "明天羽球，更正為1600")
 
     assert parsed_target_date != existing_event_date
-    assert event_updates == [("e-ball", existing_event_date, "16:00", "全家羽球")]
+    assert event_updates == []  # 「明天羽球」 is not today's (Andrew 2026-11-20, D2)
     assert reminder_updates == []
 
 
@@ -7198,12 +7194,12 @@ def test_calendar_content_only_correction_updates_titles(monkeypatch):
         "search_by_keyword",
         lambda _gid, keywords, limit=10: [event_row] if "打球" in keywords else [],
     )
-    monkeypatch.setattr(calendar_db, "list_upcoming", lambda *a, **k: [])
+    monkeypatch.setattr(calendar_db, "list_upcoming", lambda *a, **k: [event_row])
     monkeypatch.setattr(calendar_db, "list_past", lambda *a, **k: [])
     monkeypatch.setattr(
         calendar_db,
         "correct_event_and_reminder_by_id",
-        lambda group_id, event_id, new_date=None, new_time=None, new_title=None:
+        lambda group_id, event_id, new_date=None, new_time=None, new_title=None, keep_participants=False:
         event_updates.append(
             (event_id, new_date, new_time, new_title)
         )
@@ -7224,10 +7220,8 @@ def test_calendar_content_only_correction_updates_titles(monkeypatch):
     )
     monkeypatch.setattr(
         main.memory,
-        "update_reminder_schedule",
-        lambda reminder_id, remind_at, source_text=None, action=None: reminder_updates.append(
-            (reminder_id, remind_at, source_text, action)
-        )
+        "reschedule_generic_reminder",
+        lambda *args, **kwargs: reminder_updates.append((args, kwargs))
         or True,
     )
     monkeypatch.setattr(main.memory, "append_turn", lambda *a, **k: None)

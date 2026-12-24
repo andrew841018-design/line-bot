@@ -17,6 +17,7 @@ LINE → FastAPI webhook → Gemini → LINE
 
 from __future__ import annotations
 
+import dataclasses
 import asyncio
 import json as _json
 import fcntl
@@ -6540,27 +6541,6 @@ def _calendar_correction_title_candidate(text: str) -> str:
     return _calendar_correction_content_candidate(s[: marker.start()])
 
 
-def _calendar_correction_new_title(text: str, target_title: str | None) -> str | None:
-    candidate = _calendar_correction_title_candidate(text)
-    if not candidate:
-        return None
-    target = (target_title or "").strip()
-    if target and candidate in target:
-        return None
-    if target and candidate == "羽球" and "打球" in target and "羽球" not in target:
-        return target.replace("打球", "羽球")
-    if target and candidate == "洗牙" and "牙醫" in target and "洗牙" not in target:
-        return target.replace("看牙醫", "洗牙").replace("牙醫", "洗牙")
-    if target:
-        for actor in _CALENDAR_CORRECTION_ACTORS:
-            normalized_actor = _normalize_family_actor(actor)
-            if normalized_actor in target and normalized_actor not in candidate:
-                if len(candidate) <= 8:
-                    return f"{normalized_actor}{candidate}"
-                break
-    return candidate
-
-
 def _parse_calendar_correction(text: str) -> dict | None:
     s = (text or "").strip()
     if not s or _CALENDAR_CORRECTION_NEGATION_RE.search(s):
@@ -6597,202 +6577,263 @@ def _parse_calendar_correction(text: str) -> dict | None:
     }
 
 
-def _find_calendar_correction_event(
-    group_id: str, keywords: list[str], target_date: str | None
-) -> dict | None:
+def _calendar_correction_now(event: MessageEvent) -> tuple[datetime, datetime, bool]:
+    """(現在, 訊息的時間, 訊息是不是太舊)：太舊的訊息不再認「明天」「禮拜五」。測試固定時間的唯一入口。"""
+    now = datetime.now(ZoneInfo("Asia/Taipei"))
+    raw = getattr(event, "timestamp", None)
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        sent = datetime.fromtimestamp(raw / 1000, ZoneInfo("Asia/Taipei"))
+        if abs((now - sent).total_seconds()) > 86400:
+            return now, now, True
+        return now, sent, False
+    return now, now, False
+
+
+def _calendar_correction_reader(event: MessageEvent, today, stale: bool):
+    import calendar_correction
     import calendar_db
 
-    seen: set[str] = set()
-    candidates: list[dict] = []
-    for kw in keywords:
-        try:
-            rows = calendar_db.search_by_keyword(group_id, [kw], limit=10)
-        except Exception as e:
-            logger.debug("calendar correction keyword search failed kw=%s: %s", kw, e)
-            rows = []
-        for row in rows:
-            ev_id = str(row.get("event_id") or "")
-            if ev_id and ev_id not in seen:
-                seen.add(ev_id)
-                candidates.append(row)
-
-    if target_date:
-        dated = [row for row in candidates if row.get("event_date") == target_date]
-        if dated:
-            return dated[0]
-    if candidates:
-        return candidates[0]
-
-    if target_date:
-        try:
-            events = calendar_db.list_upcoming(group_id, days=90) + calendar_db.list_past(
-                group_id, days=30
-            )
-            same_day = [row for row in events if row.get("event_date") == target_date]
-            if len(same_day) == 1:
-                return same_day[0]
-        except Exception as e:
-            logger.debug("calendar correction same-day fallback failed: %s", e)
-    return None
+    # 每則訊息現讀：不用 import 時算好的 _FAMILY_ACTOR_NORMALIZE
+    names = line_mentions.configured_family_alias_mapping(include_short=True)
+    user_id = str(getattr(getattr(event, "source", None), "user_id", "") or "")
+    reader = calendar_correction.Reader(
+        today=today,
+        names=names,
+        clock_re=_QUOTED_CORRECTION_CLOCK_RE,
+        parse_clock=_parse_calendar_correction_time,
+        nearest_year=lambda day, month_day: calendar_db.resolve_corrected_date(day, None, month_day),
+        stale=stale,
+    )
+    speaker = line_mentions.load_user_aliases().get(user_id, "")
+    return dataclasses.replace(reader, speaker=reader.canon(speaker)) if speaker else reader
 
 
-def _reminder_matches_calendar_correction(
-    reminder: dict,
-    keywords: list[str],
-    target_date: str | None,
-) -> bool:
-    if target_date:
-        try:
-            rdate = datetime.fromtimestamp(
-                int(reminder["remind_at"]), tz=ZoneInfo("Asia/Taipei")
-            ).date().isoformat()
-        except Exception:
-            return False
-        if rdate != target_date:
-            return False
-    if not keywords:
-        return True
-    haystack = f"{reminder.get('action') or ''} {reminder.get('source_text') or ''}"
-    return any(kw and kw in haystack for kw in keywords)
+def _find_calendar_correction_event(group_id: str, parts, reader):
+    """這段描述對得上的未來活動（calendar_correction.Found）。資料庫出錯直接丟出去，不當成找不到。"""
+    import calendar_correction
+    import calendar_db
+    from datetime import date
+
+    return calendar_correction.pick(
+        parts,
+        calendar_db.list_upcoming(group_id, days=calendar_correction.MAX_DAYS_AHEAD),
+        reader,
+        title=lambda row: row.get("title") or "",
+        participants=lambda row: line_mentions.parse_participants(row.get("participants")),
+        day=lambda row: date.fromisoformat(str(row["event_date"])),
+    )
 
 
-def _update_calendar_correction_reminders(
-    group_id: str,
-    keywords: list[str],
-    target_date: str | None,
-    new_date: str | None,
-    new_time: str | None,
-    new_action: str | None,
-    source_text: str,
-) -> int:
+def _find_calendar_correction_reminder(group_id: str, parts, reader):
+    """這段描述對得上的一般提醒；只讀，不順便清重複。活動自己的提醒不算。"""
+    import calendar_correction
+    import reminder_overview
+
+    rows = [
+        row
+        for row in memory.list_pending_reminders_full(group_id, dedupe=False)
+        if not row["source_kind"] and not row["source_ref"]
+    ]
+    return calendar_correction.pick(
+        parts,
+        rows,
+        reader,
+        title=lambda row: row["action"],
+        participants=reminder_overview.shown_people,
+        day=lambda row: datetime.fromtimestamp(row["remind_at"], ZoneInfo("Asia/Taipei")).date(),
+        same=lambda whole, phrase: phrase in whole,
+    )
+
+
+def _plain_reminder_is_safe_to_move(row: dict, group_id: str, parts, reader) -> bool:
+    """事項就是講的那件事（「午餐後吃藥」不是「午餐」），而且沒有「前一天提醒」這種要跟著一起改的另一筆。"""
+    import calendar_correction
+    import reminder_intent
+
+    if reminder_intent.has_reminder_offset_marker(row["action"]):
+        return False
+    whole = calendar_correction.core(row["action"], reader)
+    if not calendar_correction.same_task(whole, parts.phrase):
+        return False
+    return not any(
+        other["reminder_id"] != row["reminder_id"]
+        and reminder_intent.has_reminder_offset_marker(other["action"])
+        and parts.phrase in calendar_correction.core(other["action"], reader)
+        for other in memory.list_pending_reminders_full(group_id, dedupe=False)
+    )
+
+
+_CORRECTION_QUOTE_HINT = "請引用那則行程提醒再說一次。"
+_CORRECTION_REPLIES = {
+    "error": "有收到更正，但這次沒有更改，請稍後再試，或引用那則行程提醒再說一次。",
+    "unavailable": "有收到更正，但這次沒有更改，請稍後再試，或引用那則行程提醒再說一次。",
+    "busy": "這筆提醒正在推送中，為避免送出舊內容，目前沒有變更。\n請稍後再更正。",
+    "unchanged": "這筆行程與提醒已是相同內容，沒有重複更新。",
+    "nothing_to_change": "有收到更正，但看不出要改成哪一天、幾點或什麼名稱，這次沒有更改。\n" + _CORRECTION_QUOTE_HINT,
+    "past": "有收到更正，但新的日期或時間已經過了，這次沒有更改。\n" + _CORRECTION_QUOTE_HINT,
+    "far": "有收到更正，但新的日期太遠，這次沒有更改。\n請寫上年份，或引用那則行程提醒再說一次。",
+    "person": "有收到更正，但不確定是哪一位的行程，這次沒有更改。\n" + _CORRECTION_QUOTE_HINT,
+    "plain_guarded": "有收到更正，但沒辦法確定是哪一筆提醒，這次沒有更改。\n請引用要改的那則提醒再說一次。",
+    "ambiguous": "有收到更正，但對到不只一個行程，這次沒有更改。\n請引用要改的那則行程提醒，或寫上日期再說一次。",
+}
+
+
+def _calendar_correction_choices(rows, today) -> str:
+    """不只一筆時列出來讓家人選；標題會被送出前的檢查擋下，就只說不只一筆。"""
+    import calendar_db
+
+    lines = []
+    for row in rows[:5]:
+        day = datetime.strptime(str(row["event_date"]), "%Y-%m-%d").date()
+        shown_day = f"{day.month}/{day.day}" if day.year == today.year else f"{day.year}/{day.month}/{day.day}"
+        title = re.sub(r"\s+", " ", calendar_db.event_shown_title(row)).strip()[:30]
+        lines.append(f"• {shown_day} {row.get('event_time') or ''} {title}".replace("  ", " "))
+    reply = (
+        "有收到更正，但對到不只一個行程，這次沒有更改：\n" + "\n".join(lines)
+        + "\n請引用要改的那則行程提醒，或寫上日期再說一次。"
+    )
+    return reply if _reschedule_receipt_displayable(reply) else _CORRECTION_REPLIES["ambiguous"]
+
+
+def _correct_event_from_text(group_id: str, row: dict, value) -> tuple[str, str]:
+    import calendar_db
+
+    new_date = value.day or str(row["event_date"])
+    # 改名只換名稱：參加人和要 @ 的人照原本的（不照新名稱重建）
+    keep = {"keep_participants": True} if value.title else {}
     try:
-        reminders = memory.list_pending_reminders(group_id)
-    except Exception as e:
-        logger.warning("calendar correction reminder lookup failed: %s", e)
-        return 0
+        result = calendar_db.correct_event_and_reminder_by_id(
+            group_id, str(row["event_id"]), new_date=new_date, new_time=value.clock, new_title=value.title, **keep
+        )
+        status = str(result.get("status") or "unavailable")
+    except Exception as exc:
+        logger.warning("calendar correction write failed error_type=%s", type(exc).__name__)
+        status = "unavailable"
+    if status != "updated":
+        return status, _CORRECTION_REPLIES.get(status, _CORRECTION_REPLIES["unavailable"])
+    when = f"{new_date} {value.clock or ''}".strip()
+    return status, f"已更正：{when} {value.title or row.get('title') or ''}\n行事曆已更新、提醒已同步更新 1 筆"
 
-    updated = 0
-    for reminder in reminders:
-        if not _reminder_matches_calendar_correction(reminder, keywords, target_date):
+
+def _correct_reminder_from_text(event: MessageEvent, group_id: str, row: dict, value) -> tuple[str, str, dict | None]:
+    """一般提醒剛好一筆才改（Andrew 2026-12-24），走引用改期同一個 compare-and-set。"""
+    import reminder_overview
+    import reminder_reschedule as rr
+
+    tz = ZoneInfo("Asia/Taipei")
+    old_at = int(row["remind_at"])
+    old = datetime.fromtimestamp(old_at, tz)
+    new_at = old_at
+    if value.day or value.clock:
+        new = datetime.fromisoformat(f"{value.day or old.date().isoformat()}T{value.clock or f'{old:%H:%M}'}")
+        new_at = int(new.replace(tzinfo=tz).timestamp())
+    action = value.title or str(row["action"])
+    people = reminder_overview.shown_people(row)
+    receipt = (
+        rr.unchanged_receipt(old_at, action, people)
+        if new_at == old_at and action == row["action"]
+        else f"已更新提醒\n時間：{rr.format_when(new_at)}\n事項：{reminder_overview.subject_first(action, people)}"
+        if new_at == old_at
+        else rr.updated_receipt(old_at, new_at, action, people)
+    )
+    if not _reschedule_receipt_displayable(receipt):
+        return "display_unsafe", rr.refusal_text("display_unsafe"), None
+    result = memory.reschedule_generic_reminder(
+        group_id,
+        int(row["reminder_id"]),
+        inbound_message_id=str(getattr(getattr(event, "message", None), "id", "") or ""),
+        expected_action=str(row["action"]),
+        expected_remind_at=old_at,
+        new_remind_at=new_at,
+        new_action=action,
+    )
+    status = str(result.get("status") or "unavailable")
+    if status in {"updated", "unchanged"}:
+        return status, receipt, {"reminder_id": int(row["reminder_id"])}
+    if status == "replayed":
+        reply, ref = _reschedule_replay_reply(group_id, result["log"])
+        return status, reply, ref
+    return status, rr.refusal_text(status), None
+
+
+def _calendar_correction_answer(event: MessageEvent, group_id: str, text: str, correction: dict):
+    """(status, why, 回覆, 要綁的提醒)。寫入前任何一步出錯都往外丟，由呼叫端回固定句。"""
+    import calendar_correction as cc
+
+    message_id = str(getattr(getattr(event, "message", None), "id", "") or "")
+    logged = memory.get_reminder_reschedule_log(group_id, message_id) if message_id else None
+    if logged is not None:  # LINE 重送同一則
+        reply, ref = _reschedule_replay_reply(group_id, logged)
+        return "replayed", "", reply, ref
+    now, sent, stale = _calendar_correction_now(event)
+    reader = _calendar_correction_reader(event, sent.date(), stale)
+    parts, found, why = None, cc.Found(), "short"
+    for parts in cc.cuts(text, reader):
+        why = parts.stop
+        if why:
+            if why == "person":
+                break  # 「我媽的…」「媽媽更正：…」：整則停，不換另一種切法（D10）
             continue
-        try:
-            old_dt = datetime.fromtimestamp(
-                int(reminder["remind_at"]), tz=ZoneInfo("Asia/Taipei")
-            )
-            date_part = (
-                datetime.fromisoformat(new_date).date() if new_date else old_dt.date()
-            )
-            if new_time:
-                hour_s, minute_s = new_time.split(":", 1)
-                hour, minute = int(hour_s), int(minute_s)
-            else:
-                hour, minute = old_dt.hour, old_dt.minute
-            new_dt = datetime(
-                date_part.year,
-                date_part.month,
-                date_part.day,
-                hour,
-                minute,
-                tzinfo=ZoneInfo("Asia/Taipei"),
-            )
-        except Exception as e:
-            logger.debug("calendar correction reminder compose failed: %s", e)
-            continue
-        if memory.update_reminder_schedule(
-            int(reminder["reminder_id"]),
-            int(new_dt.timestamp()),
-            source_text=source_text[:200],
-            action=new_action,
-        ):
-            updated += 1
-    return updated
+        found = _find_calendar_correction_event(group_id, parts, reader)
+        why = found.why
+        if found.rows:
+            break
+    kind = "event"
+    if parts is not None and not parts.stop and not found.rows:
+        plain = _find_calendar_correction_reminder(group_id, parts, reader)
+        if plain.rows:
+            found, kind = plain, "plain"
+            if len(plain.rows) > 1 or not _plain_reminder_is_safe_to_move(plain.rows[0], group_id, parts, reader):
+                return "plain_guarded", "plain", _CORRECTION_REPLIES["plain_guarded"], None
+    if not found.rows:
+        if why == "person":
+            return "not_found", why, _CORRECTION_REPLIES["person"], None
+        label = " / ".join(correction.get("keywords") or []) or "這筆"
+        days = parts.days if parts is not None else None
+        when = "指定日期"
+        if days is not None and days.status == "ok":
+            when = next(iter(days.days)).isoformat() if len(days.days) == 1 else days.label
+        return "not_found", why, f"有收到更正，但找不到 {when} 的「{label}」行程或提醒。", None
+    if len(found.rows) > 1:
+        return "ambiguous", "ambiguous", _calendar_correction_choices(found.rows, sent.date()), None
+    row = found.rows[0]
+    if kind == "event":
+        whose = cc.title_people(row.get("title") or "", line_mentions.parse_participants(row.get("participants")), reader)
+        if parts.people.family and not whose.family:
+            # 沒寫是誰的活動，又有那個人自己的同名提醒：不猜是哪一個
+            if _find_calendar_correction_reminder(group_id, parts, reader).rows:
+                return "plain_guarded", "plain_overlap", _CORRECTION_REPLIES["plain_guarded"], None
+        title, day, clock = row.get("title") or "", str(row["event_date"]), row.get("event_time")
+    else:
+        old = datetime.fromtimestamp(int(row["remind_at"]), ZoneInfo("Asia/Taipei"))
+        title, day, clock = row["action"], old.date().isoformat(), f"{old:%H:%M}"
+    value = cc.new_value(parts, title=title, day=day, clock=clock, reader=reader, now=now)
+    if value.status != "ok":
+        reply = _CORRECTION_REPLIES[value.status if value.status in {"past", "far"} else "nothing_to_change"]
+        return "nothing_to_change", value.status, reply, None
+    if kind == "event":
+        status, reply = _correct_event_from_text(group_id, row, value)
+        return status, "", reply, None
+    status, reply, ref = _correct_reminder_from_text(event, group_id, row, value)
+    return status, "plain", reply, ref
 
 
 def _try_handle_calendar_correction(
     event: MessageEvent, group_id: str, text: str
 ) -> bool:
+    """沒引用的更正：「聚餐改到晚上8點」。對得準才改，其他一律不動並說明。"""
     correction = _parse_calendar_correction(text)
     if correction is None:
         return False
-
-    import calendar_db
-
-    keywords = list(correction["keywords"])
-    target = _find_calendar_correction_event(
-        group_id, keywords, correction.get("target_date")
-    )
-    if target:
-        for kw in (target.get("title") or "", target.get("location") or ""):
-            if kw and kw not in keywords:
-                keywords.append(kw)
-    new_title = _calendar_correction_new_title(text, (target or {}).get("title"))
-    if new_title and new_title not in keywords:
-        keywords.append(new_title)
-
-    if target and not correction.get("new_date_explicit"):
-        target_date = target.get("event_date")
-        new_date = target.get("event_date")
-    else:
-        target_date = correction.get("target_date") or (target or {}).get("event_date")
-        new_date = correction.get("new_date") or target_date
-    new_time = correction.get("new_time")
-
-    correction_status = "not_found"
-    event_updated = False
-    reminders_updated = 0
-    if target and new_date:
-        try:
-            result = calendar_db.correct_event_and_reminder_by_id(
-                group_id,
-                str(target["event_id"]),
-                new_date=new_date,
-                new_time=new_time,
-                new_title=new_title,
-            )
-            correction_status = str(result.get("status") or "unavailable")
-            event_updated = correction_status == "updated"
-            reminders_updated = 1 if event_updated else 0
-        except Exception as e:
-            logger.warning("calendar correction event update failed: %s", e)
-            correction_status = "unavailable"
-    elif not target:
-        reminders_updated = _update_calendar_correction_reminders(
-            group_id=group_id,
-            keywords=keywords,
-            target_date=target_date,
-            new_date=new_date,
-            new_time=new_time,
-            new_action=new_title,
-            source_text=text,
+    message_id = str(getattr(getattr(event, "message", None), "id", "") or "")
+    try:
+        status, why, reply, ref = _calendar_correction_answer(event, group_id, text, correction)
+    except Exception as exc:
+        logger.warning(
+            "calendar correction failed group=%s message=%s error_type=%s", group_id, message_id, type(exc).__name__
         )
-        if reminders_updated:
-            correction_status = "updated"
-
-    if correction_status == "busy":
-        reply = (
-            "這筆提醒正在推送中，為避免送出舊內容，目前沒有變更。\n"
-            "請稍後再更正。"
-        )
-    elif correction_status == "unchanged":
-        reply = "這筆行程與提醒已是相同內容，沒有重複更新。"
-    elif correction_status not in {"updated"}:
-        label = " / ".join(correction.get("keywords") or []) or "這筆"
-        when = target_date or correction.get("new_date") or "指定日期"
-        reply = f"有收到更正，但找不到 {when} 的「{label}」行程或提醒。"
-    else:
-        title = new_title or (target or {}).get("title") or "相關提醒"
-        when_parts = [new_date or ""]
-        if new_time:
-            when_parts.append(new_time)
-        when = " ".join(p for p in when_parts if p).strip()
-        reply = f"已更正：{when} {title}".strip()
-        details: list[str] = []
-        if event_updated:
-            details.append("行事曆已更新")
-        if reminders_updated:
-            details.append(f"提醒已同步更新 {reminders_updated} 筆")
-        if details:
-            reply += "\n" + "、".join(details)
+        status, why, reply, ref = "error", "", _CORRECTION_REPLIES["error"], None
+    if status in {"updated", "unchanged"}:
         reply = line_mentions.AllowsMemberMention(reply)  # a receipt, marked after its last change (2026-11-13)
 
     burst_filter.cancel_burst(group_id)
@@ -6801,13 +6842,11 @@ def _try_handle_calendar_correction(
     # The correction reopens the event's offsets and its mirror's stages:
     # without piggyback, so the corrected event's own 🔔 never rides with
     # 「已更正」 (GP1 r3 #4; same as the quoted correction below).
-    _reply(event.reply_token, reply, group_id=group_id, include_auxiliary=False)
+    extra = {"primary_reminder_ref": ref} if ref else {}
+    _reply(event.reply_token, reply, group_id=group_id, include_auxiliary=False, **extra)
+    # 只記代碼：不記訊息、標題、稱呼
     logger.info(
-        "calendar correction handled group=%s event_updated=%s reminders_updated=%d text=%r",
-        group_id,
-        event_updated,
-        reminders_updated,
-        text[:80],
+        "calendar correction handled group=%s message=%s status=%s why=%s", group_id, message_id, status, why
     )
     return True
 

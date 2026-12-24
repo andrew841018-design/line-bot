@@ -28,6 +28,7 @@ from unittest.mock import patch
 
 import pytest
 
+import calendar_correction
 import calendar_db
 import event_reminder
 import family_poll
@@ -401,9 +402,10 @@ def test_a_corrected_event_with_details_reaches_reply_with_its_mark(line, monkey
     monkeypatch.setattr(
         main,
         "_find_calendar_correction_event",
-        lambda *_a: {"event_id": "e1", "title": "@成員甲 開會", "event_date": "2099-10-01", "location": ""},
+        lambda *_a: calendar_correction.Found(
+            rows=({"event_id": "e1", "title": "@成員甲 開會", "event_date": "2099-10-01", "location": ""},)
+        ),
     )
-    monkeypatch.setattr(main, "_calendar_correction_new_title", lambda *_a: None)
     monkeypatch.setattr(calendar_db, "correct_event_and_reminder_by_id", lambda *_a, **_k: {"status": "updated"})
     monkeypatch.setattr(main, "_labelled_turn", lambda _gid, text, **_k: text)
     monkeypatch.setattr(main.memory, "append_turn", lambda *_a, **_k: None)
@@ -411,7 +413,7 @@ def test_a_corrected_event_with_details_reaches_reply_with_its_mark(line, monkey
     monkeypatch.setattr(main.burst_filter, "cancel_burst", lambda *_a, **_k: [])
     asker_mentioned("U_B", token="TOKEN001")
 
-    assert main._try_handle_calendar_correction(_make_text_event("改成10點"), GROUP, "改成10點")
+    assert main._try_handle_calendar_correction(_make_text_event("開會改成10點"), GROUP, "開會改成10點")
 
     [message] = line.replies[0]
     assert "行事曆已更新" in message.text
@@ -491,10 +493,8 @@ def test_a_refusal_from_a_receipts_send_helper_pings_nobody(line, monkeypatch):
 def _a_calendar_correction(monkeypatch, *, found: bool) -> None:
     event = {"event_id": "e1", "title": "@成員甲 開會", "event_date": "2099-10-01", "location": ""}
     monkeypatch.setattr(main, "_parse_calendar_correction", lambda _text: {"keywords": ["@成員甲 開會"], "new_time": "10:00"})
-    monkeypatch.setattr(main, "_find_calendar_correction_event", lambda *_a: event if found else None)
-    monkeypatch.setattr(main, "_calendar_correction_new_title", lambda *_a: None)
+    monkeypatch.setattr(main, "_find_calendar_correction_event", lambda *_a: calendar_correction.Found(rows=(event,) if found else ()))
     monkeypatch.setattr(calendar_db, "correct_event_and_reminder_by_id", lambda *_a, **_k: {"status": "updated"})
-    monkeypatch.setattr(main, "_update_calendar_correction_reminders", lambda **_k: 0)
     monkeypatch.setattr(main, "_labelled_turn", lambda _gid, text, **_k: text)
     monkeypatch.setattr(main.memory, "append_turn", lambda *_a, **_k: None)
     monkeypatch.setattr(main, "_append_bot_turn", lambda *_a, **_k: None)
@@ -510,7 +510,7 @@ def test_the_correction_send_pings_for_its_receipt_only(line, monkeypatch, found
     _a_calendar_correction(monkeypatch, found=found)
     asker_mentioned("U_B", token="TOKEN001")
 
-    assert main._try_handle_calendar_correction(_make_text_event("改成10點"), GROUP, "改成10點")
+    assert main._try_handle_calendar_correction(_make_text_event("開會改成10點"), GROUP, "開會改成10點")
 
     [message] = line.replies[0]
     assert words in message.text and "@成員甲 開會" in message.text  # a receipt puts the asker's @s in front

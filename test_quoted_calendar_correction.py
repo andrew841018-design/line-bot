@@ -1562,13 +1562,14 @@ def test_quoted_route_reports_unavailable_when_db_call_raises(monkeypatch):
 
 def test_legacy_correction_route_uses_atomic_claim_aware_update(monkeypatch):
     import main
+    import calendar_correction
     import calendar_db
 
     replies: list[str] = []
     target = {
         "event_id": "event-1",
         "title": "全家壁球",
-        "event_date": "2026-08-02",
+        "event_date": "2099-08-02",
         "event_time": "19:00",
         "location": "",
     }
@@ -1577,8 +1578,8 @@ def test_legacy_correction_route_uses_atomic_claim_aware_update(monkeypatch):
         "_parse_calendar_correction",
         lambda _text: {
             "keywords": ["壁球"],
-            "target_date": "2026-08-02",
-            "new_date": "2026-08-02",
+            "target_date": "2099-08-02",
+            "new_date": "2099-08-02",
             "new_date_explicit": True,
             "new_time": "20:00",
         },
@@ -1586,12 +1587,7 @@ def test_legacy_correction_route_uses_atomic_claim_aware_update(monkeypatch):
     monkeypatch.setattr(
         main,
         "_find_calendar_correction_event",
-        lambda *_args, **_kwargs: target,
-    )
-    monkeypatch.setattr(
-        main,
-        "_calendar_correction_new_title",
-        lambda *_args, **_kwargs: None,
+        lambda *_args, **_kwargs: calendar_correction.Found(rows=(target,)),
     )
     monkeypatch.setattr(
         calendar_db,
@@ -1604,9 +1600,9 @@ def test_legacy_correction_route_uses_atomic_claim_aware_update(monkeypatch):
         lambda *args, **kwargs: pytest.fail("legacy update must not run"),
     )
     monkeypatch.setattr(
-        main,
-        "_update_calendar_correction_reminders",
-        lambda *args, **kwargs: pytest.fail("fuzzy reminder update must not run"),
+        main.memory,
+        "reschedule_generic_reminder",
+        lambda *args, **kwargs: pytest.fail("a plain reminder must not move"),
     )
     monkeypatch.setattr(main.memory, "append_turn", lambda *a, **k: None)
     monkeypatch.setattr(main, "_append_bot_turn", lambda *a, **k: None)

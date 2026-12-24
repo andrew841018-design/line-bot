@@ -1765,6 +1765,11 @@ def _resolve_corrected_date(
     ).isoformat()
 
 
+def resolve_corrected_date(current_date: str, new_date: str | None, new_month_day: tuple[int, int] | None) -> str:
+    """The day a correction means: a month and day without a year is the one nearest the event's own day."""
+    return _resolve_corrected_date(current_date, new_date, new_month_day)
+
+
 def _corrected_title_participants(title: str | None) -> list[str]:
     text = str(title or "")
     if line_mentions.names_the_family(text):
@@ -1796,6 +1801,7 @@ def correct_quoted_event_and_reminder(
     new_month_day: tuple[int, int] | None,
     new_time: str | None,
     new_title: str | None,
+    keep_participants: bool = False,
     _resolved_event_id: str | None = None,
 ) -> dict:
     """Atomically correct one exact quoted event and its pending mirror."""
@@ -1914,7 +1920,7 @@ def correct_quoted_event_and_reminder(
                 normalized_title
             )
             desired_mentions = str(reminder_row["mention_aliases"] or "[]")
-            if normalized_title is not None:
+            if normalized_title is not None and not keep_participants:
                 desired["participants"] = json.dumps(
                     corrected_participants,
                     ensure_ascii=False,
@@ -2057,8 +2063,11 @@ def correct_event_and_reminder_by_id(
     new_date: str | None,
     new_time: str | None,
     new_title: str | None,
+    keep_participants: bool = False,
 ) -> dict:
-    """Atomically correct an already-resolved event and its exact mirror."""
+    """Atomically correct an already-resolved event and its exact mirror.
+
+    ``keep_participants``: a new name leaves the people and whom the mirror rings as they were."""
 
     return correct_quoted_event_and_reminder(
         group_id,
@@ -2067,6 +2076,7 @@ def correct_event_and_reminder_by_id(
         new_month_day=None,
         new_time=new_time,
         new_title=new_title,
+        keep_participants=keep_participants,
         _resolved_event_id=event_id,
     )
 
