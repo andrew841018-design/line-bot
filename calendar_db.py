@@ -677,13 +677,11 @@ def _semantic_desired_event(
             )
         return desired
     if existing_source and not incoming_source:
-        if line_mentions.is_all_participants(_event_participants(incoming)) and not (
-            line_mentions.is_all_participants(_event_participants(existing))
-        ):
+        if line_mentions.is_all_participants(_event_participants(incoming)) and not _rings_everyone(existing):
             # A capture with no message of its own (a burst) for everyone lands on another message's event:
             # that event becomes everyone's, still one push (D5), and keeps its own people.
-            # TODO(review_metrics/deferred.md, 2026-11-21 line_bot_reminder_extract_mention_20261113 N-d): read with the bracket cut, an event of
-            # 「全家(主辦)」 counts as everyone's here, while its offset push (no cut) does not.
+            # The two are read differently on purpose, so the family is told rather than not: a 「全家(主辦)」
+            # that comes in counts as everyone, one already there does not (its days-before push does not).
             desired["participants"] = json.dumps(
                 line_mentions.with_whole_family(line_mentions.parse_participants(existing.get("participants"))),
                 ensure_ascii=False,

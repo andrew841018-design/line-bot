@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import threading
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -263,6 +264,32 @@ def user_id_for_family_role(role: str) -> str | None:
     return user_id_for_alias(role)
 
 
+_LINE_BREAKS_RE = re.compile(r"[\t\r\n\x0b\x0c\x1c-\x1f\x85\u2028\u2029]+")
+_FILLERS = "\u034f\u115f\u1160\u17b4\u17b5\u2800\u3164\uffa0"  # blank, but not format characters
+
+
+def clean_model_words(value: object) -> str:
+    """A model's words for a title, a place or a reminder: one line, no hidden characters (control,
+    zero width, bidi, blank letters), which could split a name or reorder what a receipt shows.  The
+    emoji joiner stays inside an emoji."""
+    text = _LINE_BREAKS_RE.sub(" ", str(value or ""))
+    kept: list[str] = []
+    for index, ch in enumerate(text):
+        if ch == "\u200d":
+            before, after = kept[-1:], text[index + 1:index + 2]
+            inside_emoji = (
+                before
+                and not (before[0].isalnum() or before[0].isspace())
+                and after
+                and unicodedata.category(after) in ("So", "Sm")
+            )
+            if inside_emoji:
+                kept.append(ch)
+        elif ch not in _FILLERS and unicodedata.category(ch) not in ("Cc", "Cf"):
+            kept.append(ch)
+    return re.sub(r" {2,}", " ", "".join(kept)).strip()
+
+
 def clean_participant_name(name: str) -> str:
     """A participant as an event's reminder reads it: no @ in front, nothing from a bracket on
     (「全家(主辦)」 is 全家).  The one copy; calendar_db reads participants with it."""
@@ -399,15 +426,28 @@ def whole_family_mentions(text: str | None) -> list[str]:
 _SHOP_ERRAND_RE = re.compile(
     r"(?:取貨|取件|寄件|寄貨|領貨|領件|領包裹|寄包裹|取包裹|拿包裹|退貨|繳費|店到店)\Z"
 )
+# ... unless the errand is at another place, named right in front of it: 「去郵局寄包裹@全家」 calls everyone.
+# 超商 is what FamilyMart is, so it is not one of the places, and neither is one after 全家.  Not when they
+# are not going (不用去), have been (去過, 去完), or 到／在／回 is half of another word (收到, 現在, 收回).
+_OTHER_PLACE_RE = re.compile(
+    r"(?<![不別沒])(?<!不用)(?<!不必)(?<!不要)"
+    r"(?:去(?![完過了])|(?<![收等找遲感受過看想直得提說聽碰寄送拿領折])到|(?<!現)在|(?<!收)回)"
+    r"(?:(?!全家)[^\s,，。.!！?？;；、:：]){0,6}"
+    r"(?:郵局|銀行|公司|醫院|診所|藥局|學校|公所|事務所|監理[站所]|管理室|小七|萊爾富|家樂福|好市多"
+    r"|(?<![\d/月.-])7-11|7-?ELEVEN)(?:幫[^\s,，。@]{1,3})?\Z",
+    re.IGNORECASE,
+)
+# ... and unless a branch comes after it: 「去公司取件@全家民生店」 is the shop.
+_BRANCH_RE = re.compile(r"[^\s,，。.!！?？;；、@]{1,6}(?:店|門市)")
 # After a glued errand, 全家人, 全家福, 全家聚... are still the family (the words _FAMILYMART_RE keeps too).
 _FAMILY_AFTER_RE = re.compile(r"[人福聚都團]|一起|圍爐|過年")
 
 
-# TODO(review_metrics/deferred.md, 2026-11-21 line_bot_reminder_extract_mention_20261113 C-1): an errand glued to the @ after another place is
-# named (「去郵局寄包裹@全家」) still reads as the shop; Andrew 2026-11-21 chose to ship it so (DECISIONS item 7).
 def _at_the_shop(probe: str, match: re.Match[str]) -> bool:
     """Whether an @全家 is FamilyMart, where the @ means "at" (2026-11-20, 11/21).  Two ways only: an
-    errand at the shop glued to the @ (「取件@全家」, 「寄包裹＠全家」; 「取件@全家人」 is the family), or,
+    errand at the shop glued to the @ (「取件@全家」, 「寄包裹＠全家」; 「取件@全家人」 is the family, and so
+    is 「去郵局寄包裹@全家」, where the errand is at another named place, 2026-12-24: only the words after
+    全家 can still make that one the shop), or,
     with this one @ out, a word of the shop's right after 全家 (「@全家便利商店」, 「去@全家取貨」,
     「明天 @全家取貨」).  Every other @全家 calls everyone, 去 or 到 in front included (「不要遲到@全家」,
     「記得到@全家吃飯」).  Only the Chinese 全家: 大家, 所有人, all and the rest are no shop.  ``probe`` has
@@ -415,7 +455,10 @@ def _at_the_shop(probe: str, match: re.Match[str]) -> bool:
     if match.group(1) != "全家":
         return False
     start = match.start()
-    if _SHOP_ERRAND_RE.search(probe[:start]):
+    errand = _SHOP_ERRAND_RE.search(probe[:start])
+    if errand and (
+        not _OTHER_PLACE_RE.search(probe[: errand.start()]) or _BRANCH_RE.match(probe, match.end())
+    ):
         return not _FAMILY_AFTER_RE.match(probe, match.end())
     plain = probe[:start] + probe[start + 1:]  # 全家 now starts at ``start``
     shop = _FAMILYMART_RE.match(plain, start)

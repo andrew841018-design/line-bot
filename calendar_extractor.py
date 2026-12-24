@@ -389,13 +389,13 @@ def _normalize(data: dict, family_text: str | None = None) -> dict:
     parts = data.get("participants") or []
     if not isinstance(parts, list):
         parts = []
-    parts = [str(p)[:20] for p in parts if p][:8]
+    parts = [name[:20] for name in map(line_mentions.clean_model_words, parts) if name][:8]
 
     def _s(k: str, max_len: int = 80) -> str | None:
         v = data.get(k)
         if v is None:
             return None
-        s = str(v).strip()
+        s = line_mentions.clean_model_words(v)
         return s[:max_len] if s else None
 
     # event_type whitelist — import calendar_db.EVENT_TYPES 統一 source of truth

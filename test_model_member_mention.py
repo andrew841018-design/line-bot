@@ -873,7 +873,7 @@ def _member_sites(root: Path) -> dict:
 # 2026-11-13.  Before a line here is added or changed: a 「marks a text for members」 line may only be a
 # receipt formatter building its own words, after its last change to them.  Never a sending helper (it also
 # sends refusals, and `_handle_command`'s `_reply` sends the model's /檢討) and never a model's reply.  The words
-# a receipt reads back (a stored 事項 or title) ping whom they @: TODO for the reminder-path stage 2b.  Whoever
+# a receipt reads back (a stored 事項 or title) ping whom they @: TODO at main.ReminderReceipt.  Whoever
 # lands later adds the lines of 「提到人就真 @」 (`user_mention_targets`, `push_text_with_mentions`,
 # `try_push_text_with_mentions`).
 # 改這張表＝改信任邊界，要送審（2026-12-23，事後審查 BP22）：帶 AllowsMemberMention 的字除了可以 @ 人，送出前

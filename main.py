@@ -7821,7 +7821,8 @@ def _creation_followup_reply(event: MessageEvent, group_id: str, text: str) -> s
                     # D1.  A follow-up on the message that made an event lands on that event's mirror
                     # (persist_source's event branch) and needs nothing more: the mirror reads the same
                     # message's @ (calendar_db._raw_text_reminder_aliases).  An event another message made
-                    # is not reached: its participants and offset pushes stay as they are (stage 2b).
+                    # is not reached: its participants and offset pushes stay as they are
+                    # (review_metrics/deferred.md, 2026-12-24 line_bot_family_mention_2b_20261224).
                     result = _with_family_mentions(source["text"], result)
                     rid, outcome = reminder_followup.persist_source(group_id, source, result, int(due.timestamp()))
                     if rid is not None and outcome in {"created", "duplicate"}:
@@ -20434,8 +20435,8 @@ def _explicit_range_reminder_result(
     }
 
 
-# TODO(stage 2b): a receipt's 事項 or title can still carry a member's @ an extraction model or a pasted
-# message wrote; once stored, every receipt that reads it back pings that member again.
+# TODO(review_metrics/deferred.md, 2026-12-24 line_bot_family_mention_2b_20261224): a receipt's 事項
+# or title # or title can still carry a member's @ a pasted message or an extraction model wrote; once stored, every receipt that reads it back pings that member again.
 class ReminderReceipt(line_mentions.AllowsMemberMention):
     """A group receipt that also carries the reminders it announced.
 

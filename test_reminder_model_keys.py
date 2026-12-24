@@ -16,9 +16,9 @@ raised OverflowError, which main's date check did not catch, so the drain put th
 asked the model again on every drain until the row aged out.  A null year is this year, like a
 missing one.
 
-Not covered here: the words the model writes into ``action``.  An @member or a line break there still
-reaches the receipt, and every push pings a member it names (stage 2b).  An @all there is taken out
-when the reminder is written, since stage 2: test_reminder_family_mention.py.
+Not covered here: the words the model writes into ``action``.  Line breaks and hidden characters
+are taken out (test_family_mention_leftovers.py); an @member there still reaches the receipt, and every
+push pings a member it names.  An @all there is taken out when the reminder is written: test_reminder_family_mention.py.
 
 These tests drive the real ``extract_reminder`` through a fake client (``tier`` from
 test_gemini_last_tier): a test that replaced ``extract_reminder`` itself would never reach the
@@ -211,7 +211,7 @@ def test_a_missing_hour_is_no_reminder_even_when_the_program_would_set_one(tier)
     "action",
     [pytest.param(None, id="null"), pytest.param(0, id="number"), pytest.param(["去郵局"], id="list"),
      pytest.param("", id="empty"), pytest.param("   ", id="spaces"),
-     pytest.param(" " * 50 + "去郵局寄包裹", id="blank-first-50")],
+     pytest.param(" " * 60 + "\u200b\n", id="nothing-to-see")],
 )
 def test_an_action_that_is_not_words_is_no_reminder(tier, caplog, action):
     # str(None) made a reminder whose 事項 was 「None」.

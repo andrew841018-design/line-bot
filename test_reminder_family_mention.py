@@ -696,7 +696,7 @@ def test_a_creation_follow_up_on_a_message_that_called_everyone_rings_everyone()
 def test_a_creation_follow_up_next_to_another_messages_event_rings_once_for_everyone():
     # Seat 3 I3, seat 1 F7, pinned as it is: another message already made the same visit an event for a
     # member.  The follow-up writes a row of its own (reminder_followup.persist_source) and never reaches
-    # D5, so the event keeps its participants and its offset pushes do not ring everyone (stage 2b).  At
+    # D5, so the event keeps its participants and its offset pushes do not ring everyone (a known gap).  At
     # the moment it is one push, for everyone: the event's mirror rides on the follow-up's row.
     group = schedule.G
     day = _day(1)

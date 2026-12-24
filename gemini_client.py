@@ -2560,6 +2560,10 @@ output: {{"action": "看電影", ...下週三日期, "hour": 19, "minute": 0}}�
         required = ("action", "month", "day", "hour", "minute")
         if not all(k in result for k in required):
             return None
+        if isinstance(result["action"], str):
+            import line_mentions
+
+            result["action"] = line_mentions.clean_model_words(result["action"])
         if not isinstance(result["action"], str) or not result["action"][:50].strip():
             # Not words (null, a number, a list), or blank in the 50 characters kept below: str() made
             # a null into a reminder called 「None」.

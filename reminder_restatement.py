@@ -7,6 +7,8 @@ import time
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from line_mentions import clean_model_words
+
 import memory
 
 TW = ZoneInfo("Asia/Taipei")
@@ -64,8 +66,12 @@ def complete_result(text: str, result: dict, today: date) -> dict:
             target = today + timedelta(days=(index - today.weekday()) % 7)
         result.update(year=target.year, month=target.month, day=target.day)
     clause = re.search(r"[^，,。；;\n]*(?:需要|必須|記得|要|需)帶[^。；;\n]*", text)
-    if clause and clause[0] not in str(result.get("action", "")):
-        result["action"] = f"{result.get('action', '')}，{clause[0]}"
+    if clause:
+        # Both sides cleaned: the model's words already are, so two spaces in the family's own words
+        # would read as a clause it left out.
+        words = clean_model_words(clause[0])
+        if words not in clean_model_words(result.get("action", "")):
+            result["action"] = f"{result.get('action', '')}，{words}"
     return preserve_transit_details(text, result)
 
 
