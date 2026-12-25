@@ -49,6 +49,7 @@ _LEAD = (
     "從", "把", "將", "請", "那", "先", "的", "了", "喔", "哦", "啊", "欸", "嘿", "嗨", "好",
 )
 _TAIL = (
+    "改時間", "改日期", "改期", "有改",
     "的時間", "的日期", "打來說", "通知說", "說", "已經", "還是", "一下", "幫我", "時間", "日期", "就", "先", "也", "再", "還",
     "提前", "提早", "延後", "延期", "臨時", "確定", "時間有變", "有變", "由", "要", "想", "的", "了", "喔", "哦", "啦", "吧", "啊", "欸", "從",
 )
@@ -101,34 +102,53 @@ _FILLER_RE = re.compile(
 )
 _CLAUSE_RE = re.compile(r"[,，。!！;；、\n]+")
 _ASIDE_RE = re.compile(r"[(（](?:原本|原定|本來|原來|原)[^()（）]*[)）]")
-_END = r"(?=\s*(?:$|[()（）\-~～－–—]|到|至|左右|開始|集合|見|整|喔|哦|囉|啦|了|吧|在|前後))"
+# a four-digit time no word after it makes a price, a room or a name
+_NOT_A_TIME = r"(?!\d|\s*(?:年|元|塊|人|個|室|號|樓|教室|會議室|包廂|館|桌|巷|弄|棟|線|路|餐廳|吃到飽|的?套餐))"
 _CLOCK_RE = re.compile(
     rf"(?P<h1>\d{{1,2}})\s*[:：]\s*(?P<m1>[0-5]\d)(?!\d)"
-    rf"|(?P<h2>{_NUM})\s*[點時](?!間|候|常)"
-    rf"(?:\s*(?:(?P<half>半)(?!個|小時)|(?P<quarter>[一三])刻(?!鐘)|(?P<m2>{_NUM})\s*分(?!鐘|機|店)"
-    rf"|(?P<m3>[1-5]\d|0\d|[零〇][一二三四五六七八九]|[二三四五]?十[一二三四五六七八九]?){_END}))?"
-    r"|(?P<h4>[01]\d|2[0-3])(?P<m4>[0-5]\d)(?!\d)(?!\s*(?:年|元|塊|人|個|室|號|樓|教室|會議室|包廂|館|桌|巷|弄|棟|線|路))"
+    rf"|(?P<h2>{_NUM})\s*(?:點鐘?|時)(?!間|候|常)"
+    rf"|(?P<h4>[01]\d|2[0-3])(?P<m4>[0-5]\d){_NOT_A_TIME}"
 )
-_RANGE_GAP_RE = re.compile(r"\s*(?:-|~|～|－|–|—|到|至)\s*")
+# What a number right after 「8點」 is: minutes, or a count of something.  Where both can be meant (「6點30人都到」,
+# 「8點 10-12人」) it is neither, and nothing is written.  Do not add words here to make a sentence pass: a wrong
+# minute is worse than asking again.
+_MINUTE_RE = re.compile(rf"\s*(?:(?P<half>半)(?!個|小時|天)|(?P<quarter>[一三])刻(?!鐘)|(?P<m>{_NUM})\s*分(?!鐘|機|店))")
+_NUMBER_RE = re.compile(r"(?P<gap>\s*)(?P<n>\d+|(?:(?!一[起定樣同律])[零〇一二兩三四五六七八九十])+)")  # 「三十一起去」
+_COUNTED_RE = re.compile(
+    rf"\s*(?:{_NUM}\s*(?:個(?!小時)|位|人|桌|樓(?![上下])|[Ff](?![A-Za-z])|大(?=\s*{_NUM}\s*小|人)|小時(?!前))"
+    r"|\d\s*(?:家人|面|館)|\d{1,3}\s*(?:號?室|號桌)|一(?:起|定|樣|同|律|家))"
+)
+_MAYBE_UNIT_RE = re.compile(
+    r"\s*(?:[多幾來]|[個位人名歲元塊樓Ff桌號室館面家張大小時棟間場次盒份度%天年杯組隊台折坪]|分鐘|公|月|週|周|刻)"
+)
+_NO_UNIT_RE = re.compile(r"\s*(?:大家|大門|大廳|家裡|家門|樓下|樓上)")
 _HARD_CLOCK_RE = re.compile(rf"{_NUM}\s*[點時](?!間|候|常)|\d{{1,2}}\s*[:：]\s*[0-5]\d")
 _ADDRESS_BEFORE_RE = re.compile(r"(?:路|街|巷|弄|段|掛號|號碼|\d)\s*$")
 # 1930 that no word before or after it makes a room, a price or a code
 _BARE_CLOCK_RE = re.compile(
     r"(?<![\d.])(?<!密碼)(?<!分機)(?<!代碼)(?<!號碼)(?<!電話)(?<!編號)(?<!每人)(?<!預算)(?<!教室)(?<!會議室)(?<!包廂)"
-    r"(?:[01]\d|2[0-3])[0-5]\d(?!\d|\s*(?:年|元|塊|人|個|室|號|樓|教室|會議室|包廂|館|桌))"
+    rf"(?:[01]\d|2[0-3])[0-5]\d{_NOT_A_TIME}"
 )
 # right after the value these make it another day or time, or no decision at all
 _CHANGES_RE = re.compile(
-    r"以後|之後|後|以前|之前|前|隔|那週|那周|當週|起?碼|多|不|沒|可能|也許|或|還是|如果|再|[aApP]\.?[mM]|年|月|日|號|天|點|分|秒|:|/"
+    r"以後|之後|後(?!面|門)|以前|之前|前(?!鎮|面|台|往|門)|隔(?!壁)|那週|那周|當週|起?碼|多|不|沒|可能|也許|或|還是|如果|再"
+    r"|[aApP]\.?[mM]|年|月|日(?![本式月])|號|天(?![母香津下])|點|分|秒|:|/|太"
 )
-_UNDECIDED_RE = re.compile(r"不行|沒空|不能|不要|再說|再約|再看|不確定|可能|或者|還是|如果|取消|嗎|[?？]")
-# a number right after the hour that counts something: 「8點 10個人」, 「7點2樓」, 「8點一起去」
-_COUNTED_RE = re.compile(r"\s*(?:\d{1,2}\s*(?:個|位|人|樓|[Ff]|桌|號|館|面|家|張|大|小時)|\d{1,3}\s*室|一(?:起|定|樣|同|律|家))")
+_UNDECIDED_RE = re.compile(
+    r"不行|沒空|再說|再約|再看|不確定|可能|或者|還是|如果|取消|嗎|[?？]|不要(?!遲到|忘|晚|帶)|不能(?!來的|遲到|忘)"
+    r"|太[晚早趕遠久]|會不會|好不好|有沒有|如何|怎麼樣|幾點|誰說|沒辦法"
+)
+# a new day with the hour put in words: the old hour is not what they mean
+_HOUR_IN_WORDS_RE = re.compile(
+    r"下班|放學|下課|午休|時間(?:再|未|另|待)|(?:提早|提前|延後|早|晚)(?:[\d一兩二三半]|十)[^,，。\s]{0,4}(?:小時|分|鐘頭)(?!\S{0,3}提醒)"
+)
+_OLD_VALUE_RE = re.compile(r"\s*(?:原本|原定|本來|原來)")
+
 
 _NOT_A_NAME_RE = re.compile(
     r"取消|停辦|暫停|延期|延後|提前|提早|改期|順延|線上|視訊|遠端|外帶|外送|在家|下次|改天|不|沒|別家|免|未定|待定|再說|算了"
     r"|^[一二兩三四五六七八九十幾數半]|老地方|照舊|一樣|原定|原來|原本|確定|決定|飯前|飯後|餐前|餐後|平日|假日|包廂|自費|小時"
-    r"|通知|狀況|再|都可以|各自|自己|付|開車|搭|騎|走路|隨便|先"
+    r"|什麼|哪|^改|醫[師生]$|通知|狀況|再|都可以|各自|自己|付|開車|搭|騎|走路|隨便|先"
     r"|過[一二兩三四五六七八九十幾]|(?:中心|店|館|餐廳|公司|教室|球場|車站|百貨|醫院|診所|學校)$"
     r"|[?？@嗎呢]|(?:了|啦|喔|囉|吧|耶|的|家)$|一點|比較|一下|如果|可能|應該|昨天|剛剛|之前|全部"
 )
@@ -395,9 +415,10 @@ def _words(text: str, reader: Reader, *, ends: bool) -> tuple[str, People]:
             rest = re.sub(r"的$", "", rest)
         rest = re.sub(r"^[和跟與]*的?", "", rest)  # 「媽媽和爸爸的回診」
         rest = re.sub(r"^(?:要去|去)(?=..)", "", rest)  # 「媽媽去看眼科」
-        verb = re.fullmatch(r"(?:要去|去|要)?([接載送陪找])", rest)
-        if verb and people.family:  # 「接媽媽」 is the whole task, not somebody's 「接」
-            rest = verb[1] + "".join(sorted(people.family))
+        verb = re.fullmatch(r"(?:記得)?(?:要去|去|要)?([接載送陪找])(放學|下課|下班|回家)?", rest)
+        fetched = verb and next((w for w in people.words if verb[1] + w in s), None)
+        if fetched:  # 「接媽媽」 is the whole task, not somebody's 「接」; 「媽媽接爸爸」 fetches 爸爸
+            rest = verb[1] + _SAME_PERSON.get(fetched, fetched) + (verb[2] or "")
         if len(rest) >= 2:
             return rest, people
         if source is not dated and not rest:
@@ -431,7 +452,7 @@ def _last_clause(described: str, reader: Reader) -> str:
 def _parts(mode: str, described: str, new_text: str, rename_text: Optional[str], reader: Reader, before: str = "") -> Parts:
     described = _last_clause(nfkc(described), reader)
     described = re.sub(  # 「診所通知看牙醫」: who told us is not part of the name
-        r"^\s*(?:診所|醫院|餐廳|老師|教練|店家|對方|學校|客服)(?:剛剛|剛才|剛)?(?:打電話來?|打來|來電|通知|說|表示)+(?=\S{2})", "", described)
+        r"^\s*(?:診所|醫院|餐廳|老師|教練|店家|對方|學校|客服)(?:剛剛|剛才|剛)?(?:打電話來?|打來|來電|通知(?!單)|說(?![明故書話法])|表示)+(?=\S{2})", "", described)
     source = _ACTOR_ME_RE.sub(" ", described)
     raw, people = _words(source, reader, ends=True)
     days = read_days(described, reader)
@@ -459,6 +480,14 @@ def _parts(mode: str, described: str, new_text: str, rename_text: Optional[str],
     return Parts(mode, phrase, days, people, new_text, rename_text, dayparts, stop)
 
 
+def _first_time_clause(text: str) -> int:
+    """Where the first clause with a time in it ends; the end of the text when none has one."""
+    for m in re.finditer(r"[^,，。!！;；、\n]+", text):
+        if _DAYPART_RE.search(m[0]) or _HARD_CLOCK_RE.search(m[0]) or _BARE_CLOCK_RE.search(m[0]):
+            return m.end()
+    return len(text)
+
+
 def cuts(text: str, reader: Reader) -> list[Parts]:
     """The ways to read the message, best first (at most two)."""
     s = nfkc(text)
@@ -479,7 +508,8 @@ def cuts(text: str, reader: Reader) -> list[Parts]:
         verb = re.search(r"[是為]", tail[1:])  # 「更正為1600」 starts with its own 為
         at = min((m.start() + n, m.end() + n, m[0]) for m, n in ((cut, 0), (verb, 1)) if m) if cut or verb else None
         if at is None:
-            parts = _parts("whole", tail, tail, None, reader, prefix)
+            stop = _first_time_clause(tail)  # what follows it (「，先拿蛋糕」) describes nothing
+            parts = _parts("whole", tail[:stop], _cut_dates(tail[:stop]) + tail[stop:], None, reader, prefix)
         else:
             may_rename = at[2] in _RENAME_MARKERS or at[2] in "是為"
             parts = _parts("tail", tail[: at[0]], tail[at[1]:], tail[at[1]:] if may_rename else None, reader, prefix)
@@ -585,20 +615,50 @@ class _Value:
     days_last: bool = False  # 「8點週日休息」: a day after the time, with more to say, may be about something else
 
 
-def _clock_of(m: "re.Match[str]") -> Optional[str]:
-    if m["h1"]:
-        hour, minute = int(m["h1"]), int(m["m1"])
-    elif m["h4"]:
-        hour, minute = int(m["h4"]), int(m["m4"])
+def _minute(clause: str, pos: int) -> tuple[int, Optional[int]]:
+    """The minutes after 「8點」 and where they stop; None when the number there can be read two ways."""
+    m = _MINUTE_RE.match(clause, pos)
+    if m:
+        if m["half"] or m["quarter"]:
+            return m.end(), 30 if m["half"] else 15 * _ZH[m["quarter"]]
+        raw = m["m"]
+        return m.end(), _int(raw[1:] if len(raw) > 1 and raw[0] in "零〇" else raw)
+    m = _NUMBER_RE.match(clause, pos)
+    if not m:
+        return pos, 0
+    raw, after = m["n"], clause[m.end():]
+    if re.match(r"\s*[/月]", after):
+        return pos, (0 if m["gap"] else None)  # 「8點 12/5」: a day
+    counted = _COUNTED_RE.match(clause, pos)
+    if not (re.fullmatch(r"[0-5]\d", raw) or (not raw[0].isdigit() and (len(raw) > 1 or raw == "十"))):
+        return pos, 0  # one digit, 「一起」, 「201室」: no minutes; the caller looks at what it counts
+    if not _NO_UNIT_RE.match(after) and _MAYBE_UNIT_RE.match(after):
+        return pos, (0 if counted and m["gap"] else None)
+    if re.match(r"\s*(?:[:.]|[(（]\s*(?:含|大|小|人|\d|[一二兩三四五六七八九十]))", after):
+        return pos, None
+    gap = _RANGE_GAP_RE.match(after)
+    if gap:
+        part = _DAYPART_RE.match(after, gap.end())
+        end = part.end() if part else gap.end()
+        if re.match(r"\s*\S*?\d|\s*[一二兩三四五六七八九十]", after[end:]) and not _CLOCK_RE.match(after.lstrip(), end - (len(after) - len(after.lstrip()))):
+            return pos, None  # 「8點 10-12人」
+    return m.end(), _int(raw[1:] if len(raw) > 1 and raw[0] in "零〇" else raw)
+
+
+def _match_clock(clause: str, pos: int) -> Optional[tuple[int, Optional[str]]]:
+    """Where the clock time starting here stops, and HH:MM (None: a time, but which one cannot be told)."""
+    m = _CLOCK_RE.match(clause, pos)
+    if not m:
+        return None
+    end = m.end()
+    if m["h2"]:
+        hour = _int(m["h2"])
+        end, minute = _minute(clause, end)
     else:
-        raw = m["m2"] or m["m3"] or "0"
-        raw = raw[1:] if len(raw) > 1 and raw[0] in "零〇" else raw
-        read_hour, read_minute = _int(m["h2"]), _int(raw)
-        if read_hour is None or read_minute is None:
-            return None
-        hour = read_hour
-        minute = 30 if m["half"] else 15 * _ZH[m["quarter"]] if m["quarter"] else read_minute
-    return f"{hour:02d}:{minute:02d}" if hour <= 23 and minute <= 59 else None
+        hour, minute = int(m["h1"] or m["h4"]), int(m["m1"] or m["m4"])
+    if hour is None or minute is None or hour > 23 or minute > 59:
+        return end, None
+    return end, f"{hour:02d}:{minute:02d}"
 
 
 def _with_daypart(word: str, clock: str, reader: Reader) -> Optional[str]:
@@ -627,13 +687,13 @@ def _take_range_end(clause: str, pos: int, start: tuple[str, str], reader: Reade
     part = _DAYPART_RE.match(clause, at)
     if part:
         at = re.compile(r"\s*").match(clause, part.end()).end()
-    m = _CLOCK_RE.match(clause, at)
-    if not m:
+    found = _match_clock(clause, at)
+    if not found:
         return pos, start
-    end = _clock_of(m)
+    stop, end = found
     word, clock = start
     if end is None:
-        return m.end(), None
+        return stop, None
     if part:
         word = word or part[0]
         last = _with_daypart(part[0], end, reader)
@@ -642,7 +702,7 @@ def _take_range_end(clause: str, pos: int, start: tuple[str, str], reader: Reade
         ends = [end, f"{int(end[:2]) + 12:02d}{end[2:]}"] if int(end[:2]) <= 12 else [end]
     first = _with_daypart(word, clock, reader)
     fits = first is not None and any(_minutes(e) > _minutes(first) for e in ends)
-    return m.end(), ((word, clock) if fits else None)
+    return stop, ((word, clock) if fits else None)
 
 
 def _take(clause: str, value: _Value, reader: Reader) -> Optional[int]:
@@ -660,12 +720,12 @@ def _take(clause: str, value: _Value, reader: Reader) -> Optional[int]:
             continue
         part = _DAYPART_RE.match(clause, pos)
         at = re.compile(r"\s*").match(clause, part.end()).end() if part else pos
-        clock_m = _CLOCK_RE.match(clause, at)
+        clock_m = _match_clock(clause, at)
         if clock_m:
-            read = _clock_of(clock_m)
+            stop, read = clock_m
             if read is None:
                 return None
-            pos, start = _take_range_end(clause, clock_m.end(), (part[0] if part else "", read), reader)
+            pos, start = _take_range_end(clause, stop, (part[0] if part else "", read), reader)
             if start is None:
                 return None
             value.clocks.append(start)
@@ -703,6 +763,12 @@ def _read_value(text: str, reader: Reader) -> Optional[_Value]:
     joins = True
     for n, clause in enumerate(c for c in _CLAUSE_RE.split(text) if c.strip()):
         mine = _Value()
+        old = _OLD_VALUE_RE.match(clause) if value.dates or value.clocks else None
+        if old:  # 「8點，原本7點」 (「不是7點」 stays refused): the old one, when that is all it says
+            said = _take(clause[old.end():], mine, reader)
+            if said == len(clause) - old.end() and len(mine.clocks) < 2 and len(mine.dates) < 2:
+                continue
+            return None
         end = _take(clause, mine, reader)
         if end is None:
             return None
@@ -723,6 +789,8 @@ def _read_value(text: str, reader: Reader) -> Optional[_Value]:
         value.dates += mine.dates
         value.clocks += mine.clocks
         value.dayparts += mine.dayparts
+    if value.dates and not value.clocks and _HOUR_IN_WORDS_RE.search(text):
+        return None  # 「改到禮拜五下班後」, 「改到明天，提早一小時」
     return value
 
 
@@ -770,7 +838,6 @@ def new_value(parts: Parts, *, title: str, day: str, clock: Optional[str], reade
     whole = parts.mode == "whole"  # one stretch both describes and changes: its day says which one
     text = parts.new_text
     if whole:
-        text = _cut_dates(text)
         starts = [m.start() for m in (_DAYPART_RE.search(text), _HARD_CLOCK_RE.search(text), re.search(r"(?<!\d)\d{4}(?!\d)", text)) if m]
         text = text[min(starts):] if starts else ""
     value = _read_value(text, reader)

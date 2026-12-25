@@ -850,6 +850,95 @@ def test_only_an_activity_becomes_the_name(name):
     assert value_of(f"聚餐改成{name}") in {"none", "bad"}
 
 
+def test_minutes_are_right_or_nothing_whatever_follows():
+    """The minutes × what is written right after them × a gap.  Written from the words, not from the code: a number glued to 「點」 is
+    never dropped as a count, and a count is never minutes."""
+    after = [
+        "", "大家準時", "樓下見", "家裡集合", "大門口見", "大安站見", "家人都到", "人都到", "個人", "位", "樓", "F", "桌", "小朋友先吃", "號出口", "張太太先到",
+        "吃火鍋", "報到", "出發", "鼎泰豐", "開始", "左右", "到", "見", "整", "分", "分鐘前到", "多人", "幾個人", "歲以下免費", "元", "到12個人", "-12人", "~15人",
+        "至12人", "(含小孩)", "（六個大人）", "到九點", "-21:00", "一起去", "日本料理", "天母", "前鎮", "後面那家", "大2小", "天", "度", "棟", "月",
+    ]
+    counts = {"個人", "位", "樓", "F", "桌", "人都到", "大2小"}
+    applied = 0
+    for hour, number, tail, gap, gap2 in itertools.product(["晚上6", "晚上8", "下午3"], ["05", "10", "12", "15", "20", "30", "45", "十五", "三十", "五十"], after, ["", " "], ["", " "]):
+        start = {"晚上6": 18, "晚上8": 20, "下午3": 15}[hour]
+        minute = int(number) if number.isdigit() else {"十五": 15, "三十": 30, "五十": 50}[number]
+        new = f"{hour}點{gap}{number}{gap2}{tail}"
+        got = value_of(f"聚餐改到{new}")
+        if isinstance(got, str):
+            continue
+        applied += 1
+        day, clock, name = got
+        allowed = {f"{start:02d}:{minute:02d}"}
+        if gap and tail in counts:
+            allowed = {f"{start:02d}:00"}
+        if tail in {"到12個人", "-12人", "~15人", "至12人", "(含小孩)", "（六個大人）", "多人", "幾個人", "歲以下免費", "元", "分鐘前到", "月"}:
+            allowed = set()
+        assert day is None and name is None and clock in allowed, (new, got)
+    assert applied > 1200
+
+
+@pytest.mark.parametrize(("new", "expected"), [
+    ("晚上6點45大家準時", "18:45"), ("晚上6點30家裡集合", "18:30"), ("晚上6點30 鼎泰豐", "18:30"), ("晚上6點30吃火鍋", "18:30"),
+    ("下午3點20報到", "15:20"), ("早上9點15出發", "09:15"), ("早上9點30樓下見", "09:30"), ("晚上8點，不要遲到喔", "20:00"), ("晚上8點 日本料理", "20:00"),
+    ("晚上8點 前鎮那家", "20:00"), ("晚上8點，原本7點", "20:00"), ("晚上8點三個人", "20:00"), ("晚上8點二樓", "20:00"), ("晚上8點鐘", "20:00"), ("晚上6點三十一起去", "18:30"),
+])
+def test_everyday_times_are_read(new, expected):
+    assert value_of(f"聚餐改到{new}") == (None, expected, None)
+
+
+@pytest.mark.parametrize("new", [
+    "晚上8點 10到12個人", "明天晚上8點 10-12人", "晚上8點10~15人", "晚上8點 15(含小孩)", "禮拜五下班後", "明天放學後", "明天，提早一小時", "明天早半小時",
+    "明天，時間再通知", "明天，時間未定", "明天，幾點再喬", "晚上8點太晚了", "晚上8點會不會太晚", "明天太趕了", "明天的話我就沒辦法去", "禮拜六幾點", "晚上8點好不好",
+    "晚上8點，不是7點", "1010餐廳", "1200吃到飽", "晚上8點12/5",
+])
+def test_nothing_is_written_when_it_is_not_settled(new):
+    assert value_of(f"聚餐改到{new}") in {"bad", "none"}
+
+
+@pytest.mark.parametrize("name", ["吃什麼", "某某醫師", "改吃燒肉"])
+def test_these_are_no_new_names(name):
+    assert value_of(f"聚餐改成{name}") == "none"
+
+
+@pytest.mark.parametrize("rest", ["先拿蛋糕", "請幫忙拿蛋糕", "先打球", "鼎泰豐", "地點鼎泰豐", "謝謝", "記得帶禮物", "明天先拿蛋糕"])
+@pytest.mark.parametrize("lead", ["更正：聚餐晚上8點", "更正：聚餐是晚上8點", "聚餐改到晚上8點", "更正一下，聚餐晚上8點喔"])
+def test_what_is_said_afterwards_never_picks_another_event(world, lead, rest):
+    dinner = world.event("全家聚餐", "2026-11-22")
+    others = [world.event("拿蛋糕", "2026-11-22", "15:00"), world.event("全家打球", "2026-11-23", "16:00")]
+    before = [world.shown(e) for e in others]
+    world.say(f"{lead}，{rest}")
+    assert [world.shown(e) for e in others] == before
+    assert world.shown(dinner)[1:] == ("2026-11-22", "19:00" if "明天" in rest else "20:00")
+
+
+def test_a_day_said_after_the_time_is_not_dropped(world):
+    dinner = world.event("全家聚餐", "2026-11-22")
+    world.say("更正：聚餐晚上8點，12/5")  # privacy-safe-fixture
+    assert world.shown(dinner)[1:] in {("2026-12-05", "20:00"), ("2026-11-22", "19:00")}
+
+
+@pytest.mark.parametrize(("title", "text"), [
+    ("公司說明會", "學校說明會改到下午3點"), ("看故事書", "老師說故事改到下午3點"), ("媽媽接爸爸", "接媽媽改到晚上7點"), ("妹妹接弟弟", "接妹妹改到下午5點"),
+    ("爸爸接媽媽", "接爸爸改到晚上7點"),
+])
+def test_a_name_that_only_looks_alike_is_left(world, title, text):
+    event = world.event(title, "2026-11-25", "18:00")
+    before = world.shown(event)
+    world.say(text)
+    assert world.shown(event) == before
+
+
+@pytest.mark.parametrize(("title", "text"), [
+    ("媽媽接爸爸", "接爸爸改到晚上7點"), ("接妹妹放學", "接妹妹改到晚上7點"), ("記得接妹妹", "接妹妹改到晚上7點"), ("學校說明會", "學校說明會改到晚上7點"),
+    ("全家聚餐", "聚餐改時間，改到晚上7點"), ("全家聚餐", "聚餐改期，改到晚上7點"),
+])
+def test_the_same_thing_said_shorter_is_found(world, title, text):
+    event = world.event(title, "2026-11-25", "18:00")
+    world.say(text)
+    assert world.shown(event)[2] == "19:00"
+
+
 def test_new_names_still_work():
     assert value_of("聚餐改成吃火鍋") == (None, None, "全家吃火鍋")
     assert value_of("更正：聚餐是桌遊") == (None, None, "全家桌遊")
@@ -865,7 +954,7 @@ def test_every_way_of_putting_it_is_right_or_nothing():
     others = [
         "", "鼎泰豐", "公司", "10個人", "3大2小", "2樓", "5F", "201室", "一起去", "一定要到", "密碼1234", "每人500", "1小時", "記得帶傘", "媽媽家",
         "明天要訂位", "我6點先到", "羽球照舊", "羽球改到後天", "早上要上班", "週日休息", "11/30前回覆", "以後再說", "之前", "不行", "多", "地址中山路12號",
-        "一刻鐘", "20分鐘", "半小時", "零食自備", "五個人", "二樓", "十人", "三號桌",
+        "一刻鐘", "20分鐘", "半小時", "10-12人", "大家準時", "樓下見", "家裡集合", "大門口見", "零食自備", "五個人", "二樓", "十人", "三號桌",
     ]
     applied = wrong = 0
     for (day, day_value), (clock, clock_value), other, gap in itertools.product(days.items(), times.items(), others, ["", " ", "，", "\n"]):
